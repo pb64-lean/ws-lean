@@ -363,15 +363,21 @@ private inductive Http1Plan where
   | retire (error : Error)
   | accept (response : ByteArray) (opening : Http1Opening)
 
-private def prepareHttp1 (stream : Transport.ByteStream) (policy : Policy)
-    (config : Config) (context : Http1Context) : Async Http1Plan := do
-  let (raw, stream) ← match ← Transport.Http1.receiveRequestHead stream config.connection.limits with
-    | .ok value => pure value
-    | .error error =>
-        if error.kind == .handshake then
-          return .reject { status := 400 } (.failed (ofUpgradeFailure error))
-        else
-          return .retire (ofUpgradeFailure error)
+/-- An external parser supplies normalized fields. Bound their serialized size
+here. The stream parser has already applied the limits to the original bytes. -/
+private def parsedHeadFitsLimits (head : Handshake.Http1.Head) (limits : Limits) : Bool :=
+  let startBytes := match head.startLine with
+    | .request line => line.method.utf8ByteSize + 1 + line.target.utf8ByteSize +
+        " HTTP/".utf8ByteSize + (toString line.version.major).utf8ByteSize + 1 +
+        (toString line.version.minor).utf8ByteSize
+    | .response _ => 0
+  head.headers.size <= limits.maxHeaderCount && startBytes <= limits.maxStartLineBytes &&
+    startBytes + 4 + Headers.serializedSize head.headers <= limits.maxHandshakeBytes &&
+    head.headers.all (fun header => header.name.utf8ByteSize <= limits.maxHeaderNameBytes &&
+      header.value.size <= limits.maxHeaderValueBytes)
+
+private def prepareHttp1Head (stream : Transport.ByteStream) (raw : Handshake.Http1.Head)
+    (policy : Policy) (context : Http1Context) : Async Http1Plan := do
   let accepted ← match Handshake.Http1.validateClientRequest raw with
     | .ok request => pure request
     | .error error =>
@@ -411,6 +417,17 @@ private def prepareHttp1 (stream : Transport.ByteStream) (policy : Policy)
               status := if mapped.kind == .invalidArgument then 500 else 400 } (.failed mapped)
       pure (.accept response { stream, request, acceptance, negotiated })
 
+private def prepareHttp1 (stream : Transport.ByteStream) (policy : Policy)
+    (config : Config) (context : Http1Context) : Async Http1Plan := do
+  let (raw, stream) ← match ← Transport.Http1.receiveRequestHead stream config.connection.limits with
+    | .ok value => pure value
+    | .error error =>
+        if error.kind == .handshake then
+          return .reject { status := 400 } (.failed (ofUpgradeFailure error))
+        else
+          return .retire (ofUpgradeFailure error)
+  prepareHttp1Head stream raw policy context
+
 private def commitHttp1Plan (stream : Transport.ByteStream) (application : Application)
     (config : Config) (gate : Std.Mutex DeadlineGate) (plan : Http1Plan) :
     Async (Except Error Unit) := do
@@ -447,8 +464,8 @@ private def commitHttp1Plan (stream : Transport.ByteStream) (application : Appli
             opening.negotiated application
 
 private def handleHttp1Owned (stream : Transport.ByteStream) (policy : Policy)
-    (application : Application) (config : Config) (context : Http1Context) :
-    Async (Except Error Unit) := do
+    (application : Application) (config : Config) (context : Http1Context)
+    (head : Option Handshake.Http1.Head := none) : Async (Except Error Unit) := do
   match validateConfig config with
   | .error error =>
       retireStream stream config
@@ -458,8 +475,15 @@ private def handleHttp1Owned (stream : Transport.ByteStream) (policy : Policy)
     retireStream stream config
     return .error (failure .invalidArgument "HTTP/1 server scheme must be http or https")
   let gate ← newDeadlineGate config.openingTimeoutMs
-  match ← boundedWithGate stream gate config.openingTimeoutMs
-      (prepareHttp1 stream policy config context) with
+  let prepare := match head with
+    | none => prepareHttp1 stream policy config context
+    | some head =>
+        if parsedHeadFitsLimits head config.connection.limits then
+          prepareHttp1Head stream head policy context
+        else
+          pure (.reject { status := 400 }
+            (.failed (failure .handshake "HTTP opening metadata exceeds configured limits")))
+  match ← boundedWithGate stream gate config.openingTimeoutMs prepare with
   | .expired =>
       retireStream stream config
       pure (.error openingTimeoutError)
@@ -474,6 +498,18 @@ def handleHttp1 (stream : Transport.ByteStream) (policy : Policy)
     (application : Application) (config : Config := {}) (context : Http1Context := {}) :
     Async (Except Error Unit) := do
   let result ← try handleHttp1Owned stream policy application config context catch error =>
+    stream.abort
+    retireStream stream config
+    pure (.error (failure .runtime (toString error)))
+  if let .error error := result then reportError config error
+  pure result
+
+/-- Take ownership after an HTTP server has parsed the opening head. The stream
+must begin with the first byte following that head, including any buffered bytes. -/
+def handleHttp1Request (stream : Transport.ByteStream) (head : Handshake.Http1.Head)
+    (policy : Policy) (application : Application) (config : Config := {}) (context : Http1Context := {}) :
+    Async (Except Error Unit) := do
+  let result ← try handleHttp1Owned stream policy application config context (some head) catch error =>
     stream.abort
     retireStream stream config
     pure (.error (failure .runtime (toString error)))

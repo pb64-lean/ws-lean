@@ -269,10 +269,67 @@ def invalidPolicyRejectionTest : IO Unit := do
   expect (text.startsWith "HTTP/1.1 500 ")
     "invalid policy rejection did not fall back to status 500"
 
+def parsedHeadTests : IO Unit := do
+  let .ok (.done head remaining) := (Handshake.Http1.Parser.request {}).feed
+      ((requestWire "Sec-WebSocket-Version: 13\r\n") ++ "coalesced".toUTF8)
+    | throw (IO.userError "failed to parse the opening fixture")
+  expect (remaining == "coalesced".toUTF8) "parser did not retain subsequent bytes"
+  let transport ← memoryStream none
+  let reads ← IO.mkRef 0
+  let stream := { transport.stream with recvImpl := fun _ => do
+    reads.modify (· + 1)
+    pure (.error (Transport.Failure.protocol "opening head was read twice")) }
+  let seen ← IO.mkRef false
+  let result ← Async.block <| Server.handleHttp1Request stream head (fun request => do
+    expect (request.target == "/chat" && request.authority == "example.test") "parsed request metadata changed"
+    seen.set true
+    pure (.reject { status := 403 })) (fun _ => throw (IO.userError "rejected opening reached application"))
+  expect result.isOk "parsed opening rejection did not complete"
+  expect ((← seen.get) && (← reads.get) == 0) "parsed opening read the transport before policy rejection"
+  expect ((← rejectionText transport).startsWith "HTTP/1.1 403 ") "parsed opening emitted wrong status"
+  let limited ← memoryStream none
+  let reached ← IO.mkRef false
+  let rejected ← Async.block <| Server.handleHttp1Request limited.stream head
+    (fun _ => do reached.set true; pure (.reject {})) (fun _ => pure ())
+    { connection := { limits := { maxHeaderCount := 1 } } }
+  expect (!rejected.isOk && !(← reached.get)) "parsed opening ignored configured metadata limits"
+  expect ((← rejectionText limited).startsWith "HTTP/1.1 400 ") "oversized parsed head did not receive a final rejection"
+
+  let .ok text := Frame.encode .client (some 0x11223344) {
+      opcode := .text, payload := "first frame".toUTF8 }
+    | throw (IO.userError "could not encode coalesced text")
+  let .ok close := Frame.encode .client (some 0x22334455) { opcode := .close }
+    | throw (IO.userError "could not encode coalesced Close")
+  let .ok (.done parsed tail) := (Handshake.Http1.Parser.request {}).feed
+      (requestWire "Sec-WebSocket-Version: 13\r\n" ++ text ++ close)
+    | throw (IO.userError "could not parse request with coalesced frames")
+  let accepted ← memoryStream none
+  let upgraded ← Transport.Http1.withInitialInbound accepted.stream tail
+  let result ← Async.block <| Server.handleHttp1Request upgraded parsed
+    (fun _ => pure (.accept {})) (fun session => do
+      let .ok (some (.message message)) ← Connection.receive session.connection
+        | throw (IO.userError "application did not receive the coalesced message")
+      expect (message.data == "first frame".toUTF8) "upgrade changed the first frame")
+  expect result.isOk "parsed opening with coalesced frames failed"
+  let writes ← accepted.writes.get
+  expect ((writes[0]? >>= Header.asciiString?).any (·.startsWith "HTTP/1.1 101 "))
+    "parsed opening did not write the upgrade before responding to frames"
+
+def exactWireLimitTest : IO Unit := do
+  let wire := requestWire "Sec-WebSocket-Version:13\r\n"
+  let transport ← memoryStream (some wire)
+  let result ← Async.block <| Server.handleHttp1 transport.stream
+    (fun _ => pure (.reject { status := 403 })) (fun _ => pure ())
+    { connection := { limits := { maxHandshakeBytes := wire.size } } }
+  expect (result.isOk && (← rejectionText transport).startsWith "HTTP/1.1 403 ")
+    "raw opening at its exact wire-byte limit did not reach policy"
+
 def main : IO Unit := do
   http1VersionTests
   http2VersionTests
   http2RejectionOctetsTest
   openingDeadlineTests
   invalidPolicyRejectionTest
+  parsedHeadTests
+  exactWireLimitTest
   IO.println "server opening tests passed"
