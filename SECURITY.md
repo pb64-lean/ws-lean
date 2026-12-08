@@ -17,7 +17,8 @@ expected and observed behavior, potential impact, and any known mitigation.
 
 ## Security boundary
 
-The native DEFLATE adapter, Lean runtime, operating system networking, DNS,
-system trust store, and TLS implementation are within the trusted computing
-boundary. Remote peers are untrusted. Pure protocol checks and conformance tests
-do not establish that external components implement their contracts faithfully.
+The native DEFLATE and UTF-8 adapters, Lean runtime, operating system
+networking, DNS, system trust store, and TLS implementation are within the
+trusted computing boundary. Remote peers are untrusted. Pure protocol checks
+and conformance tests do not establish that external components implement their
+contracts faithfully.

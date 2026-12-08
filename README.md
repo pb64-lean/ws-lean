@@ -73,6 +73,15 @@ admission; once admitted, a write is connection-owned and the caller observes
 its eventual result. Receive cancellation does not leave a hidden consumer
 that could take a later event.
 
+Retained async tasks can use `Connection.receiveCooperatively` with a
+cancellation token. `tryReceiveCooperatively` polls the same result without
+waiting. `sendTextCooperatively` waits for write completion, and
+`sendTextBatchCooperatively` writes several text messages together while
+preserving their WebSocket boundaries. Keep the sending task alive until it
+completes. If a batch exceeds its frame or byte budget, or the connection
+negotiated compression, the call returns `invalidArgument` before writing.
+Callers can then retry with individual sends.
+
 `wss` uses system trust and verifies both the certificate chain and endpoint
 identity by default. A PEM trust-anchor string can be supplied with
 `TrustPolicy.pem`. `TrustPolicy.insecureSkipVerification` is an explicit test
@@ -86,8 +95,11 @@ that choice per message.
 ## Server
 
 Server policy is shared by the two HTTP mappings. `handleHttp1` owns one
-already-accepted plain or TLS stream. `extendedConnectHandler` produces a
-handler that can be installed in an HTTP/2 application table:
+already-accepted plain or TLS stream. If the HTTP server has already parsed
+the opening head, pass it to `Server.handleHttp1Request` along with the stream
+positioned just after the head. Use `Transport.Http1.withInitialInbound` to
+return any buffered frame bytes to that stream. `extendedConnectHandler`
+produces a handler that can be installed in an HTTP/2 application table.
 
 ```lean
 import Ws
@@ -137,12 +149,19 @@ response.
 Bazel is authoritative:
 
 ```sh
-bazel build //...
-bazel test //...
+bazel build --lockfile_mode=error //... //Conformance:echo_server //Conformance:load_client
+bazel test //... --lockfile_mode=error
 ```
 
-The checked-in Bazel lock file and Lean toolchain pin make those commands
-reproducible. The Lake package exists for editor integration only.
+`MODULE.bazel` pins the public dependency archives and selects the Lean
+4.35.0 toolchain from `rules_lean`. With Elan and a C/C++ toolchain
+installed, Lake builds the Lean library and both native UTF-8 tests.
+
+```sh
+lake build
+lake exe utf8_bool_test
+lake exe utf8_partial_test
+```
 
 The interoperability runner is manual because it requires Docker:
 

@@ -3,16 +3,16 @@
 This project is pre-release, so public APIs may still be refined. Compatibility
 and migration consequences must nevertheless be made explicit.
 
-Use the dependency checkout layout expected by `MODULE.bazel`, then run the
-authoritative checks from this repository's root:
+Run the authoritative checks from the repository root. Bazel fetches the
+dependency archives pinned in `MODULE.bazel`.
 
 ```sh
-bazel build //...
-bazel test //...
+bazel build --lockfile_mode=error //... //Conformance:echo_server //Conformance:load_client
+bazel test //... --lockfile_mode=error
 ```
 
-Lake exists only for editor feedback and does not replace Bazel validation.
-After an intentional dependency change, refresh the module lock through the
+Lake also supports editor feedback and native UTF-8 tests. After an
+intentional dependency change, refresh the module lock through the
 actual build graph and review the complete diff:
 
 ```sh

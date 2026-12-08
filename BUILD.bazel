@@ -1,11 +1,33 @@
 package(default_visibility = ["//visibility:public"])
 
 load("@rules_lean//lean:defs.bzl", "lean_assurance_test", "lean_library", "lean_test")
+load("//:native_targets.bzl", "WS_OWN_NATIVE_TARGETS")
+
+# Keep this byte primitive independently usable by downstream callers.
+lean_library(
+    name = "byte_array_utf8",
+    srcs = ["Ws/Internal/ByteArrayUtf8.lean"],
+    deps = ["//native:byte_array_utf8"],
+)
+
+# Borrowed UTF-8 validity and exact-suffix progress; no String construction.
+lean_library(
+    name = "utf8",
+    srcs = ["Ws/Internal/Utf8.lean"],
+    deps = ["//native:utf8"],
+)
 
 lean_library(
     name = "ws_lean",
-    srcs = ["Ws.lean"] + glob(["Ws/**/*.lean"]),
+    srcs = ["Ws.lean"] + glob(
+        ["Ws/**/*.lean"],
+        exclude = [
+            "Ws/Internal/ByteArrayUtf8.lean",
+            "Ws/Internal/Utf8.lean",
+        ],
+    ),
     deps = [
+        ":utf8",
         "//native:ws_deflate_ffi",
         "@http2_lean//:http2",
         "@http2_lean//:runtime",
@@ -43,12 +65,15 @@ lean_assurance_test(
         "Ws.Connection.awaitCompletion",
         "Ws.Connection.awaitCompletionIO",
         "Ws.Connection.awaitTaskWithin",
+        "Ws.Connection.deliverReadyData",
         "Ws.Connection.nextIncomingIO",
         "Ws.Connection.readerLoop",
         "Ws.Connection.receiveClosedIO",
         "Ws.Connection.servicePendingControls",
         "Ws.Connection.waitCloseDeadline",
         "Ws.Connection.writerLoop",
+        "Ws.Frame.Decoder.feedFrames",
+        "Ws.Frame.maskOwned",
         "Ws.Server.awaitTimedTask",
         "Ws.Transport.ByteStream.recv?",
         "Ws.Transport.Http1.receiveHead",
@@ -65,13 +90,14 @@ lean_assurance_test(
     ],
     expected_implemented_by = {},
     expected_extern_declarations = {
+        "Ws.Internal.ByteArrayUtf8.appendUtf8": "all:standard:ws_byte_array_append_utf8",
+        "Ws.Internal.Utf8.validate": "all:standard:ws_byte_array_validate_utf8",
+        "Ws.Internal.Utf8.validatedPrefixEnd": "all:standard:ws_byte_array_validated_utf8_prefix_end",
         "Ws.PerMessageDeflate.Raw.Context.close": "all:standard:ws_deflate_close",
         "Ws.PerMessageDeflate.Raw.createRaw": "all:standard:ws_deflate_create",
         "Ws.PerMessageDeflate.Raw.processRaw": "all:standard:ws_deflate_process",
     },
-    expected_native_targets = [
-        "//native:lean_runtime_headers",
-        "//native:ws_deflate_ffi",
+    expected_native_targets = WS_OWN_NATIVE_TARGETS + [
         "@http2-lean+//native:lean_runtime_headers",
         "@http2-lean+//native:posix_ffi",
         "@tls13-lean++_repo_rules+hacl//:hacl",
@@ -79,7 +105,7 @@ lean_assurance_test(
         "@tls13-lean+//HaclStar:lean_runtime_headers",
         "@zlib+//:z",
     ],
-    deps = [":ws_lean"],
+    deps = [":byte_array_utf8", ":ws_lean"],
 )
 
 lean_test(
@@ -165,5 +191,19 @@ lean_test(
 lean_test(
     name = "permessage_deflate_raw_test",
     srcs = ["Test/PerMessageDeflateRawTest.lean"],
+    deps = [":ws_lean"],
+)
+
+# Full-array native/reference equality, aliases and bounded word seams.
+lean_test(
+    name = "utf8_bool_test",
+    srcs = ["Test/Utf8BoolTest.lean"],
+    deps = [":byte_array_utf8", ":utf8"],
+)
+
+# Incremental state/error equality, suffix progress and fragment/control coverage.
+lean_test(
+    name = "utf8_partial_test",
+    srcs = ["Test/Utf8PartialTest.lean"],
     deps = [":ws_lean"],
 )

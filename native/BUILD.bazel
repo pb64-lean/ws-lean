@@ -1,8 +1,7 @@
 package(default_visibility = ["//visibility:public"])
 
 load("@rules_cc//cc:defs.bzl", "cc_library")
-load("@rules_lean//lean:defs.bzl", "lean_runtime_headers")
-load("@rules_lean//lean:defs.bzl", "lean_generated_c_file")
+load("@rules_lean//lean:defs.bzl", "lean_generated_c_file", "lean_runtime_headers")
 
 lean_runtime_headers(
     name = "lean_runtime_headers",
@@ -25,6 +24,34 @@ cc_library(
     ],
 )
 
+# Append borrowed String bytes to an owned ByteArray.
+cc_library(
+    name = "byte_array_utf8",
+    srcs = ["byte_array_utf8.c"],
+    hdrs = ["byte_array_utf8.h"],
+    deps = [":lean_runtime_headers"],
+)
+
+# Compile generated declarations against the C header as a separate ABI check.
+lean_generated_c_file(
+    name = "byte_array_utf8_generated_c",
+    dep = "//:byte_array_utf8",
+    module_suffix = "/Ws/Internal/ByteArrayUtf8.c",
+)
+
+cc_library(
+    name = "byte_array_utf8_extern_abi_compile",
+    srcs = [":byte_array_utf8_generated_c"],
+    additional_compiler_inputs = ["byte_array_utf8.h"],
+    copts = [
+        "-include",
+        "$(location byte_array_utf8.h)",
+        "-Werror",
+        "-Wno-unused-variable",
+    ],
+    deps = [":lean_runtime_headers"],
+)
+
 # Compile the generated extern declarations beside the handwritten header so
 # every calling-convention or representation mismatch is a C compiler error.
 lean_generated_c_file(
@@ -40,6 +67,34 @@ cc_library(
     copts = [
         "-include",
         "$(location ws_deflate.h)",
+        "-Werror",
+        "-Wno-unused-variable",
+    ],
+    deps = [":lean_runtime_headers"],
+)
+
+# Lean’s runtime UTF-8 validator uses the C++ ABI.
+cc_library(
+    name = "utf8",
+    srcs = ["utf8.cc"],
+    hdrs = ["utf8.h"],
+    deps = [":lean_runtime_headers"],
+)
+
+# Compile generated declarations against the C header as a separate ABI check.
+lean_generated_c_file(
+    name = "utf8_generated_c",
+    dep = "//:utf8",
+    module_suffix = "/Ws/Internal/Utf8.c",
+)
+
+cc_library(
+    name = "utf8_extern_abi_compile",
+    srcs = [":utf8_generated_c"],
+    additional_compiler_inputs = ["utf8.h"],
+    copts = [
+        "-include",
+        "$(location utf8.h)",
         "-Werror",
         "-Wno-unused-variable",
     ],

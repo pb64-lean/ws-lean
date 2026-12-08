@@ -89,9 +89,14 @@ private structure State where
   abortRequested : Bool := false
   closeTimedOut : Bool := false
   terminalReceiveError? : Option ReceiveError := none
+  /-- Only admitted cooperative calls register; each removes its entry on exit.
+  Termination takes the remaining promises under the phase-transition lock. -/
+  cooperativeNextId : Nat := 0
+  cooperativePending : Array (Nat × IO.Promise (Except SendError Unit)) := #[]
 
 private inductive WriteOperation where
   | message (message : Message.Message) (compress : Bool)
+  | textFrames (wire : ByteArray)
   | ping (payload : ByteArray)
   | pong (payload : ByteArray)
   | automaticPong (payload : ByteArray)
@@ -100,6 +105,10 @@ private inductive WriteOperation where
 private structure WriteRequest where
   operation : WriteOperation
   completion : IO.Promise (Except SendError Unit)
+
+private inductive NextWrite where
+  | data (request? : Option WriteRequest)
+  | control (request? : Option WriteRequest)
 
 private structure Runtime where
   role : Role
@@ -117,6 +126,7 @@ private structure Runtime where
   abortStarted : IO.Promise Unit
   terminal : IO.Promise Termination
   incoming : Std.CloseableChannel Message.Event
+  selection : Async NextWrite
 
 private inductive ReaderResult where
   | clean
@@ -354,7 +364,7 @@ private def submitControlOpenIO (runtime : Runtime) (operation : WriteOperation)
 private def submitOpenIO (runtime : Runtime) (operation : WriteOperation)
     (cancellation? : Option Std.CancellationToken) : IO (Except SendError Unit) :=
   match operation with
-  | .message .. => submitDataOpenIO runtime operation cancellation?
+  | .message .. | .textFrames _ => submitDataOpenIO runtime operation cancellation?
   | _ => submitControlOpenIO runtime operation cancellation?
 
 /-- Spawn an IO polling action as the exact task exposed by an `Async` value.
@@ -446,7 +456,7 @@ private def executeControlWrite (runtime : Runtime) (operation : WriteOperation)
       match Message.Close.payload runtime.role value with
       | .error error => pure (.error (sendErrorOfProtocol error))
       | .ok payload => sendFrame runtime { opcode := .close, payload }
-  | .message .. => pure (.error {
+  | .message .. | .textFrames _ => pure (.error {
       kind := .protocol, message := "data request appeared on the control queue" })
 
 private def markCloseSent (runtime : Runtime) : BaseIO Unit :=
@@ -566,25 +576,35 @@ private def sendData (runtime : Runtime) (message : Message.Message) (compress :
       fin := index + 1 == count
       rsv1 := compressed && index == 0
       opcode
-      payload := payload.extract start stop
+      payload := if count == 1 then payload else payload.extract start stop
     }
     match ← sendFrame runtime frame with
     | .ok _ => pure ()
     | .error error => return .failed error
   pure .sent
 
-private inductive NextWrite where
-  | data (request? : Option WriteRequest)
-  | control (request? : Option WriteRequest)
+/-- A bounded group of complete encoded frames shares one native write. Controls
+queued before this group retain priority; native writes already in flight remain
+subject to the transport's existing cooperative cancellation contract. -/
+private def sendTextFrames (runtime : Runtime) (wire : ByteArray) : Async DataWriteResult := do
+  match ← servicePendingControls runtime with
+  | .error error => return .failed error
+  | .ok true => return .interruptedByClose
+  | .ok false => pure ()
+  match ← runtime.stream.send wire with
+  | .ok () => pure .sent
+  | .error error => pure (.failed (sendErrorOfTransport error))
+
+private def executeDataWrite (runtime : Runtime) (operation : WriteOperation) : Async DataWriteResult :=
+  match operation with
+  | .message message compress => sendData runtime message compress
+  | .textFrames wire => sendTextFrames runtime wire
+  | _ => pure (.failed { kind := .protocol, message := "invalid data operation" })
 
 private def nextWrite (runtime : Runtime) : Async NextWrite := do
   match ← runtime.control.tryRecv with
   | some request => pure (.control (some request))
-  | none =>
-      Selectable.one #[
-        Selectable.case runtime.control.recvSelector fun request => pure (.control request),
-        Selectable.case runtime.outbound.recvSelector fun request => pure (.data request)
-      ]
+  | none => runtime.selection
 
 private partial def writerLoop (runtime : Runtime) : Async WriterResult := do
   match ← nextWrite runtime with
@@ -629,13 +649,13 @@ private partial def writerLoop (runtime : Runtime) : Async WriterResult := do
   | .data (some request) =>
       releaseAdmission runtime
       match request.operation with
-      | .message message compress =>
+      | .message .. | .textFrames _ =>
           let isOpen ← runtime.state.atomically do pure ((← get).phase == .open)
           if !isOpen then
             resolveWrite request (.error {
               kind := .closed, message := "WebSocket close handshake has started" })
             return ← writerLoop runtime
-          let dataResult ← try sendData runtime message compress catch error =>
+          let dataResult ← try executeDataWrite runtime request.operation catch error =>
             resolveWrite request (.error {
               kind := .cancelled, message := "WebSocket data write was cancelled" })
             throw error
@@ -663,7 +683,7 @@ private partial def writerLoop (runtime : Runtime) : Async WriterResult := do
           pure (.failed error)
 
 private def deliver (runtime : Runtime) (event : Message.Event) :
-    Async (Except ReceiveError Unit) := do
+    BaseIO (Except ReceiveError Unit) := do
   if ← runtime.incoming.trySend event then
     pure (.ok ())
   else
@@ -768,6 +788,36 @@ private def failProtocolAfterPublishedData (runtime : Runtime) (error : Error)
     Std.Async.sleep (Std.Time.Millisecond.Offset.ofNat 5)
   failReader runtime (receiveErrorOfProtocol error)
 
+private inductive ReadyDataResult where
+  | paused (offset : Nat) (publishedData : Bool)
+  | invalid (error : Error) (publishedData : Bool)
+  | failed (error : ReceiveError)
+  deriving Inhabited
+
+/-- Publish a consecutive run of already-validated complete data frames in one
+BaseIO action. Stop before any frame that requires Message state or asynchronous
+control/compression work. Failure variants preserve the existing handoff policy. -/
+private partial def deliverReadyData (runtime : Runtime) (validatedText : Bool)
+    (decoder : @& Message.Decoder) (frames : @& Array Frame.Frame)
+    (offset : Nat) (publishedData : Bool) : BaseIO ReadyDataResult := do
+  if !validatedText then return .paused offset publishedData
+  if h : offset < frames.size then
+    let frame := frames[offset]
+    if frame.fin && !frame.rsv1 && !decoder.receivedClose && decoder.fragment?.isNone &&
+        (frame.opcode == .text || frame.opcode == .binary) then
+      if frame.payload.size > decoder.limits.maxMessagePayloadBytes then
+        return .invalid
+          (Error.messageTooBig "WebSocket message exceeds the configured payload limit")
+          publishedData
+      let event : Message.Event := .message {
+        kind := if frame.opcode == .text then .text else .binary
+        data := frame.payload }
+      match ← deliver runtime event with
+      | .ok _ => deliverReadyData runtime validatedText decoder frames (offset + 1) true
+      | .error error => return .failed error
+    else return .paused offset publishedData
+  else return .paused offset publishedData
+
 private partial def readerLoop (runtime : Runtime) (frameDecoder : Frame.Decoder)
     (messageDecoder : Message.Decoder) (publishedData : Bool := false) : Async ReaderResult := do
   match ← runtime.stream.recv? with
@@ -780,48 +830,65 @@ private partial def readerLoop (runtime : Runtime) (frameDecoder : Frame.Decoder
       let frameDecoder := batch.decoder
       let mut decoder := messageDecoder
       let mut publishedData := publishedData
-      for frame in batch.frames do
-        let (next, events) ← match decoder.feed frame with
-          | .ok result => pure result
-          | .error error =>
-              return ← failProtocolAfterPublishedData runtime error publishedData
-        decoder := next
-        for event in events do
-          match event with
-          | .message message =>
-              let observable ← match ← inflateMessage runtime message with
+      let mut cursor := 0
+      while cursor < batch.frames.size do
+        match ← deliverReadyData runtime frameDecoder.validateTextPayload decoder
+            batch.frames cursor publishedData with
+        | .paused next published => cursor := next; publishedData := published
+        | .invalid error published =>
+          return ← failProtocolAfterPublishedData runtime error published
+        | .failed error => return ← failReader runtime error
+        if h : cursor < batch.frames.size then
+          let frame := batch.frames[cursor]
+          cursor := cursor + 1
+          let (next, events) ← match decoder.feed frame with
+            | .ok result => pure result
+            | .error error =>
+                return ← failProtocolAfterPublishedData runtime error publishedData
+          decoder := next
+          for event in events do
+            match event with
+            | .message message =>
+                if message.compressed then
+                  let observable ← match ← inflateMessage runtime message with
+                    | .error error => return ← failReader runtime error
+                    | .ok message => pure (.message message)
+                  match ← deliver runtime observable with
+                  | .ok _ => publishedData := true
+                  | .error error => return ← failReader runtime error
+                else
+                  -- The decoder already owns this exact uncompressed event;
+                  -- skip the no-op IO inflation result and a new event wrapper.
+                  match ← deliver runtime event with
+                  | .ok _ => publishedData := true
+                  | .error error => return ← failReader runtime error
+            | .ping payload =>
+                -- Protocol control is serviced before application publication,
+                -- so a full incoming queue cannot suppress the mandatory Pong.
+                match ← sendAutomaticPong runtime payload with
+                | .ok _ => pure ()
+                | .error error => return ← failReader runtime {
+                    kind := if error.kind == .timeout then .timeout else .transport,
+                    message := s!"automatic Pong failed: {error.message}" }
+                match ← deliver runtime event with
+                | .ok _ => pure ()
                 | .error error => return ← failReader runtime error
-                | .ok message => pure (.message message)
-              match ← deliver runtime observable with
-              | .ok _ => publishedData := true
-              | .error error => return ← failReader runtime error
-          | .ping payload =>
-              -- Protocol control is serviced before application publication,
-              -- so a full incoming queue cannot suppress the mandatory Pong.
-              match ← sendAutomaticPong runtime payload with
-              | .ok _ => pure ()
-              | .error error => return ← failReader runtime {
-                  kind := if error.kind == .timeout then .timeout else .transport,
-                  message := s!"automatic Pong failed: {error.message}" }
-              match ← deliver runtime event with
-              | .ok _ => pure ()
-              | .error error => return ← failReader runtime error
-          | .pong _ =>
-              match ← deliver runtime event with
-              | .ok _ => pure ()
-              | .error error => return ← failReader runtime error
-          | .close _ =>
-              -- Stop Message-level decoding at the peer Close. In particular,
-              -- data following Close in the same transport chunk cannot
-              -- replace the exact Close reply with a later protocol error.
-              match ← processEvent runtime event with
-              | .error error => return ← failReader runtime error
-              | .ok _ => pure ()
-              -- A peer Close is terminal protocol state. Publish it when room
-              -- remains, but never let application backpressure prevent the
-              -- reply or turn a completed handshake into another failure.
-              discard <| runtime.incoming.trySend event
-              return .clean
+            | .pong _ =>
+                match ← deliver runtime event with
+                | .ok _ => pure ()
+                | .error error => return ← failReader runtime error
+            | .close _ =>
+                -- Stop Message-level decoding at the peer Close. In particular,
+                -- data following Close in the same transport chunk cannot
+                -- replace the exact Close reply with a later protocol error.
+                match ← processEvent runtime event with
+                | .error error => return ← failReader runtime error
+                | .ok _ => pure ()
+                -- A peer Close is terminal protocol state. Publish it when room
+                -- remains, but never let application backpressure prevent the
+                -- reply or turn a completed handshake into another failure.
+                discard <| runtime.incoming.trySend event
+                return .clean
       if let some error := batch.error? then
         return ← failProtocolAfterPublishedData runtime error publishedData
       readerLoop runtime frameDecoder decoder publishedData
@@ -886,10 +953,15 @@ private def retire (runtime : Runtime) : Async Unit := do
 
 private def snapshotTermination (runtime : Runtime) (kind : TerminationKind)
     (detail? : Option String := none) : BaseIO Termination := do
-  let termination ← runtime.state.atomically do
+  let (termination, pending) ← runtime.state.atomically do
     let state ← get
-    set { state with phase := .terminal }
-    pure { kind, localClose? := state.localClose?, peerClose? := state.peerClose?, detail? }
+    set { state with phase := .terminal, cooperativePending := #[] }
+    pure (({ kind, localClose? := state.localClose?, peerClose? := state.peerClose?, detail? } : Termination),
+      state.cooperativePending)
+  -- Resolve after unlocking: a resumed sender removes its own registration.
+  -- The terminal phase rejects every registration racing this snapshot.
+  for (_, completion) in pending do
+    completion.resolve (.error (terminalSendError termination))
   discard <| runtime.terminal.resolve termination
   pure termination
 
@@ -1197,10 +1269,15 @@ def start (role : Role) (stream : Transport.ByteStream) (config : Config := {})
   let abortStarted ← IO.Promise.new
   let terminal ← IO.Promise.new
   let incoming ← Std.CloseableChannel.new (some config.incomingCapacity)
+  let selectors : Array (Selectable NextWrite) := #[
+    Selectable.case control.recvSelector fun request => pure (.control request),
+    Selectable.case outbound.recvSelector fun request => pure (.data request)
+  ]
+  let selection : Async NextWrite := Selectable.one selectors
   let runtime : Runtime := {
     role, stream, config, compression? := compressionSession?, state,
     admission, outbound, controlAdmission, control, closeStarted, closeFinished, closeWritten,
-    abortStarted, terminal, incoming
+    abortStarted, terminal, incoming, selection
   }
   let deadline ← Async.toIO (closeDeadlineLoop runtime)
   let abortSignal ← Async.toIO (abortSignalLoop runtime)
@@ -1416,6 +1493,210 @@ def requestAbort (connection : Connection) : IO Unit := do
   -- would skip their catches and could make the owner's selector fail.
   connection.runtime.stream.abort
   discard <| connection.runtime.abortStarted.resolve ()
+
+/-- Read a settled task directly; pending tasks retain the normal async wait.
+The readiness check is monotonic, so the get cannot block this worker. -/
+private def awaitReady (task : Task α) : Async α := do
+  if ← IO.hasFinished task then return task.get
+  Async.ofAsyncTask (task.map (sync := true) Except.ok)
+
+/-- Consume one buffered event without waiting or checking cancellation.
+The caller owns cancellation checkpoints around its bounded drain. None makes
+no claim about EOF or owner failure; normal receive retains terminal ownership.
+Closed buffered events still drain in FIFO order. -/
+def tryReceiveBufferedEvent (connection : @& Connection) : BaseIO (Option Message.Event) :=
+  connection.runtime.incoming.tryRecv
+
+/-- Probe only buffered events without allocating terminal-result wrappers.
+Cancellation refuses consumption; none makes no claim about termination. After
+an empty probe, receiveCooperatively remains responsible for waiting and
+reporting EOF, owner failure, or cancellation. Closed buffered events still drain. -/
+def tryReceiveEventCooperatively (connection : @& Connection)
+    (cancellation : @& Std.CancellationToken) : BaseIO (Option Message.Event) := do
+  if ← cancellation.isCancelled then return none
+  tryReceiveBufferedEvent connection
+
+/-- Nonblocking cooperative probe. Outer none means not ready, while a ready
+result preserves receiveCooperatively's event/EOF/error contract. Cancellation
+wins before buffered data; a closed queue waits for owner settlement on a later
+normal receive rather than hiding a wait inside this probe. -/
+def tryReceiveCooperatively (connection : Connection)
+    (cancellation : Std.CancellationToken) :
+    IO (Option (Except ReceiveError (Option Message.Event))) := do
+  if ← cancellation.isCancelled then
+    return some (.error {
+      kind := .cancelled, message := "WebSocket receive was cancelled" })
+  if let some event ← connection.runtime.incoming.tryRecv then
+    return some (.ok (some event))
+  if !(← connection.runtime.incoming.isClosed) then return none
+  -- A final event can arrive between the empty probe and observing closure.
+  -- Once closed, this second drain excludes that race before reporting EOF.
+  if let some event ← connection.runtime.incoming.tryRecv then
+    return some (.ok (some event))
+  if !(← IO.hasFinished connection.owner) then return none
+  match connection.owner.get with
+  | .error error => throw error
+  | .ok termination => return some (← receiveResultAfterTermination connection termination)
+
+/-- Cooperatively cancellable receive without occupying a shared IO worker.
+The caller must retain this action until its cancellation token wins; forced
+IO.cancel is deliberately reserved for the original exact-worker API. -/
+def receiveCooperatively (connection : Connection)
+    (cancellation : Std.CancellationToken) :
+    Async (Except ReceiveError (Option Message.Event)) := do
+  if ← cancellation.isCancelled then
+    return .error { kind := .cancelled, message := "WebSocket receive was cancelled" }
+  -- Check cancellation before consuming buffered data. Under backlog, avoid
+  -- constructing selectors and choosing a random polling order per message.
+  if let some event ← connection.runtime.incoming.tryRecv then
+    return .ok (some event)
+  let selected : Option (Option Message.Event) ← Selectable.one #[
+    .case connection.runtime.incoming.recvSelector (fun event => pure (some event)),
+    .case cancellation.selector (fun _ => pure none)]
+  match selected with
+  | none => return .error {
+      kind := .cancelled, message := "WebSocket receive was cancelled" }
+  | some (some event) => return .ok (some event)
+  | some none =>
+    let termination? ← Selectable.one #[
+      .case (asyncTaskSelector connection.owner) (fun value => pure (some value)),
+      .case cancellation.selector (fun _ => pure none)]
+    match termination? with
+    | none => pure (.error {
+        kind := .cancelled, message := "WebSocket receive was cancelled" })
+    | some termination => receiveResultAfterTermination connection termination
+
+private def submitCooperatively (connection : Connection) (operation : WriteOperation) :
+    Async (Except SendError Unit) := do
+  if (← connection.runtime.admission.tryRecv).isNone then
+    let some _ ← awaitReady (← connection.runtime.admission.recv)
+      | return .error { kind := .closed, message := "WebSocket connection is closed" }
+  let completion ← IO.Promise.new
+  let registered? ← connection.runtime.state.atomically do
+    let state ← get
+    if state.phase != .open then return none
+    let id := state.cooperativeNextId
+    set { state with
+      cooperativeNextId := id + 1
+      cooperativePending := state.cooperativePending.push (id, completion) }
+    return some id
+  let some id := registered? | do
+    releaseAdmission connection.runtime
+    return .error { kind := .closed, message := "WebSocket close handshake has started" }
+  try
+    let request : WriteRequest := { operation, completion }
+    if !(← connection.runtime.outbound.trySend request) then
+      releaseAdmission connection.runtime
+      return .error { kind := .closed, message := "WebSocket writer is closed" }
+    -- A write or the terminal owner resolves this exact promise. No per-send
+    -- timer and no losing callback on the connection-long terminal task remain.
+    match ← awaitReady completion.result? with
+    | some result => pure result
+    | none => pure (.error { kind := .cancelled, message := "write completion was dropped" })
+  finally
+    connection.runtime.state.atomically do
+      modify fun state => { state with cooperativePending :=
+        state.cooperativePending.filter (fun entry => entry.1 != id) }
+
+/-- Send from a retained cooperative task, using asynchronous admission and
+completion waits rather than a blocking IO polling worker. Once admitted, the
+connection owns the write and this action must be joined, not forcibly cancelled. -/
+def sendTextCooperatively (connection : Connection) (text : String) :
+    Async (Except SendError Unit) := do
+  let message : Message.Message := { kind := .text, data := text.toUTF8 }
+  if message.data.size > connection.runtime.config.limits.maxMessagePayloadBytes then
+    return .error { kind := .invalidArgument, message := "message exceeds configured limit" }
+  let compress := chooseCompression connection message {}
+  let count := if message.data.isEmpty then 1 else
+    (message.data.size + connection.runtime.config.fragmentSize - 1) /
+      connection.runtime.config.fragmentSize
+  if !compress && count > connection.runtime.config.limits.maxFragmentsPerMessage then
+    return .error { kind := .invalidArgument, message := "message exceeds configured fragment limit" }
+  submitCooperatively connection (.message message compress)
+
+/-- Unmasked server frames need no effects until the complete wire is admitted.
+Keep this loop outside `Async` so each text/fragment does not retain a task
+continuation around its pure validation and encoding. -/
+@[noinline] private def encodeUnmaskedTextBatch (config : Config) (texts : Array String) :
+    Except SendError ByteArray := Id.run do
+  let limitFrames := 64
+  let limitBytes := 256 * 1024
+  let mut wire := ByteArray.empty
+  let mut frameCount := 0
+  for text in texts do
+    let data := text.toUTF8
+    if data.size > config.limits.maxMessagePayloadBytes then
+      return .error { kind := .invalidArgument, message := "message exceeds configured limit" }
+    let fragmentSize := config.fragmentSize
+    let count := if data.isEmpty then 1 else (data.size + fragmentSize - 1) / fragmentSize
+    if count > config.limits.maxFragmentsPerMessage || frameCount + count > limitFrames then
+      return .error { kind := .invalidArgument, message := "text batch exceeds frame budget" }
+    for index in [:count] do
+      let payload := if count == 1 then data else
+        data.extract (index * fragmentSize) (min data.size ((index + 1) * fragmentSize))
+      let headerSize := if payload.size < 126 then 2 else if payload.size < 65536 then 4 else 10
+      if wire.size + headerSize + payload.size > limitBytes then
+        return .error { kind := .invalidArgument, message := "text batch exceeds byte budget" }
+      -- The loop's error state otherwise retains the old wire while encodeInto
+      -- appends, forcing copy-on-write of its entire prefix. Errors discard the
+      -- local batch, so release that state reference before consuming the buffer.
+      let output := wire
+      wire := ByteArray.empty
+      match Frame.encodeInto output .server none {
+          fin := index + 1 == count
+          opcode := if index == 0 then .text else .continuation
+          payload } with
+      | .error error => return .error (sendErrorOfProtocol error)
+      | .ok encoded =>
+        wire := encoded
+        frameCount := frameCount + 1
+  return .ok wire
+
+/-- Coalesce complete WebSocket text frames into one bounded native write.
+All validation precedes admission: an invalidArgument result writes no frames,
+so callers can safely fall back to individual sends. Compression uses that
+fallback; this path leaves every individual frame boundary and mask intact. -/
+def sendTextBatchCooperatively (connection : Connection) (texts : Array String) :
+    Async (Except SendError Unit) := do
+  if texts.isEmpty then return .ok ()
+  if connection.runtime.compression?.isSome then
+    return .error {
+      kind := .invalidArgument
+      message := "batched text requires individual sends when compression is negotiated" }
+  if !connection.runtime.role.masksOutbound then
+    match encodeUnmaskedTextBatch connection.runtime.config texts with
+    | .error error => return .error error
+    | .ok wire => return ← submitCooperatively connection (.textFrames wire)
+  let limitFrames := 64
+  let limitBytes := 256 * 1024
+  let mut wire := ByteArray.empty
+  let mut frameCount := 0
+  for text in texts do
+    let data := text.toUTF8
+    if data.size > connection.runtime.config.limits.maxMessagePayloadBytes then
+      return .error { kind := .invalidArgument, message := "message exceeds configured limit" }
+    let fragmentSize := connection.runtime.config.fragmentSize
+    let count := if data.isEmpty then 1 else (data.size + fragmentSize - 1) / fragmentSize
+    if count > connection.runtime.config.limits.maxFragmentsPerMessage ||
+        frameCount + count > limitFrames then
+      return .error { kind := .invalidArgument, message := "text batch exceeds frame budget" }
+    for index in [:count] do
+      let payload := if count == 1 then data else
+        data.extract (index * fragmentSize) (min data.size ((index + 1) * fragmentSize))
+      let headerSize := (if payload.size < 126 then 2 else if payload.size < 65536 then 4 else 10) +
+        (if connection.runtime.role.masksOutbound then 4 else 0)
+      if wire.size + headerSize + payload.size > limitBytes then
+        return .error { kind := .invalidArgument, message := "text batch exceeds byte budget" }
+      let maskKey? ← if connection.runtime.role.masksOutbound then some <$> randomMaskKey else pure none
+      let encoded ← match Frame.encode connection.runtime.role maskKey? {
+          fin := index + 1 == count
+          opcode := if index == 0 then .text else .continuation
+          payload } with
+        | .ok bytes => pure bytes
+        | .error error => return .error (sendErrorOfProtocol error)
+      wire := wire ++ encoded
+      frameCount := frameCount + 1
+  submitCooperatively connection (.textFrames wire)
 
 end Connection
 

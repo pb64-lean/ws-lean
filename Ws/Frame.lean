@@ -1,6 +1,7 @@
 module
 
 public import Ws.Basic
+import all Ws.Basic
 public import Ws.Utf8
 
 public section
@@ -67,12 +68,28 @@ def applyMask (key : UInt32) (payload : ByteArray) : ByteArray := Id.run do
     output := output.push (payload[i]! ^^^ maskByte key i)
   return output
 
+-- Extract once into one owned buffer, then XOR in place. The source is only
+-- borrowed by the copy; proof-bounded ByteArray.set maps to an inline store
+-- with ownership checking and does not update size/capacity for every byte.
+@[noinline] private partial def maskOwned (key : UInt32) (cursor : Nat)
+    (output : ByteArray) : ByteArray :=
+  if h : cursor < output.size then
+    let byte := output[cursor]
+    maskOwned ((key <<< 8) ||| (key >>> 24)) (cursor + 1)
+      (output.set cursor (byte ^^^ (key >>> 24).toUInt8) h)
+  else output
+
 private def applyMaskFrom (key : UInt32) (payloadOffset : Nat)
-    (payload : ByteArray) : ByteArray := Id.run do
-  let mut output := ByteArray.emptyWithCapacity payload.size
-  for i in [0:payload.size] do
-    output := output.push (payload[i]! ^^^ maskByte key (payloadOffset + i))
-  return output
+    (bytes : ByteArray) (first stop : Nat) : ByteArray :=
+  let stop := min stop bytes.size
+  if first >= stop then ByteArray.empty
+  else
+    let key := match payloadOffset % 4 with
+      | 0 => key
+      | 1 => (key <<< 8) ||| (key >>> 24)
+      | 2 => (key <<< 16) ||| (key >>> 16)
+      | _ => (key <<< 24) ||| (key >>> 8)
+    maskOwned key 0 (bytes.extract first stop)
 
 private def maskKeyAt (bytes : ByteArray) (offset : Nat) : UInt32 :=
   bytes[offset]!.toUInt32 <<< 24 |||
@@ -80,9 +97,14 @@ private def maskKeyAt (bytes : ByteArray) (offset : Nat) : UInt32 :=
     bytes[offset + 2]!.toUInt32 <<< 8 |||
     bytes[offset + 3]!.toUInt32
 
+private def readUnsignedLoop (bytes : @& ByteArray) : Nat → Nat → Nat → Nat
+  | 0, _, value => value
+  | remaining + 1, offset, value =>
+    readUnsignedLoop bytes remaining (offset + 1)
+      (value * 256 + bytes[offset]!.toNat)
+
 private def readUnsigned (bytes : ByteArray) (offset count : Nat) : Nat :=
-  (List.range count).foldl
-    (fun value i => value * 256 + bytes[offset + i]!.toNat) 0
+  readUnsignedLoop bytes count offset 0
 
 private structure HeaderInfo where
   fin : Bool
@@ -185,10 +207,11 @@ def new (role : Role) (limits : Limits := {}) (allowRsv1 : Bool := false)
 
 private def payloadSlice (header : HeaderInfo) (bytes : ByteArray)
     (payloadStart relativeStart relativeStop : Nat) : ByteArray :=
-  let wire := bytes.extract (payloadStart + relativeStart) (payloadStart + relativeStop)
+  let first := payloadStart + relativeStart
+  let stop := payloadStart + relativeStop
   match header.maskKey? with
-  | none => wire
-  | some key => applyMaskFrom key relativeStart wire
+  | none => bytes.extract first stop
+  | some key => applyMaskFrom key relativeStart bytes first stop
 
 private def textValidationBase? (validate : Bool) (fragmented : Bool)
     (fragmentTextUtf8? : Option Utf8.State) (header : HeaderInfo) : Option Utf8.State :=
@@ -206,103 +229,109 @@ private def retainedSuffix (bytes : ByteArray) (offset : Nat) : ByteArray :=
   else if offset == bytes.size then ByteArray.empty
   else bytes.extract offset bytes.size
 
+@[noinline] private def finishFeed (role : Role) (limits : Limits)
+    (allowRsv1 validateTextPayload : Bool) (bytes : ByteArray) (offset : Nat)
+    (frames : Array Frame) (fragmentedMessage : Bool)
+    (fragmentTextUtf8? partialTextUtf8? : Option Utf8.State)
+    (partialTextBytes : Nat) (error? : Option Error) : FeedResult :=
+  { decoder := {
+      role, limits, allowRsv1, validateTextPayload
+      buffered := retainedSuffix bytes offset
+      fragmentedMessage, fragmentTextUtf8?, partialTextUtf8?, partialTextBytes }
+    frames
+    error? }
+
+-- Carry state directly between frames. The former mutable while loop packed
+-- seven nested pairs and a continuation closure for each completed frame.
+private instance : Nonempty FeedResult := ⟨{ decoder := default }⟩
+
+@[noinline] private partial def feedFrames (role : Role) (limits : Limits)
+    (allowRsv1 validateTextPayload : Bool) (bytes : @& ByteArray) (offset : Nat)
+    (frames : Array Frame) (fragmentedMessage : Bool)
+    (fragmentTextUtf8? partialTextUtf8? : Option Utf8.State)
+    (partialTextBytes : Nat) : FeedResult :=
+  match decodeHeader role limits allowRsv1 bytes offset with
+  | .error error =>
+    finishFeed role limits allowRsv1 validateTextPayload bytes offset frames
+      fragmentedMessage fragmentTextUtf8? partialTextUtf8? partialTextBytes (some error)
+  | .ok .needMore =>
+    finishFeed role limits allowRsv1 validateTextPayload bytes offset frames
+      fragmentedMessage fragmentTextUtf8? partialTextUtf8? partialTextBytes none
+  | .ok (.ready header) =>
+    let payloadStart := offset + header.headerLength
+    let availablePayload := min header.payloadLength (bytes.size - payloadStart)
+    let complete := availablePayload == header.payloadLength
+    let validationState? := match partialTextUtf8? with
+      | some state => some state
+      | none => textValidationBase? validateTextPayload fragmentedMessage
+          fragmentTextUtf8? header
+    let validatedBytes := if partialTextUtf8?.isSome then
+        min partialTextBytes availablePayload
+      else 0
+    let available := payloadSlice header bytes payloadStart validatedBytes availablePayload
+    let checkedStateResult : Except Error (Option Utf8.State) :=
+      match validationState? with
+      | none => .ok none
+      | some state => some <$> Utf8.feed state available
+    match checkedStateResult with
+    | .error error =>
+      finishFeed role limits allowRsv1 validateTextPayload bytes offset frames
+        fragmentedMessage fragmentTextUtf8? partialTextUtf8? partialTextBytes (some error)
+    | .ok checkedState? =>
+      if !complete then
+        finishFeed role limits allowRsv1 validateTextPayload bytes offset frames
+          fragmentedMessage fragmentTextUtf8? checkedState?
+          (if checkedState?.isSome then availablePayload else 0) none
+      else
+        let finishResult : Except Error Unit :=
+          match checkedState? with
+          | some state => if header.fin then Utf8.finish state else .ok ()
+          | none => .ok ()
+        match finishResult with
+        | .error error =>
+          finishFeed role limits allowRsv1 validateTextPayload bytes offset frames
+            fragmentedMessage fragmentTextUtf8? partialTextUtf8? partialTextBytes (some error)
+        | .ok _ =>
+          -- Preserve reuse of the complete unmasked payload when no prefix
+          -- was validated by an earlier transport chunk.
+          let payload := if validatedBytes == 0 then available
+            else payloadSlice header bytes payloadStart 0 header.payloadLength
+          let frame : Frame := {
+            fin := header.fin, rsv1 := header.rsv1, opcode := header.opcode, payload }
+          let frames := frames.push frame
+          let offset := payloadStart + header.payloadLength
+          let nextFragmented :=
+            if !fragmentedMessage then
+              (header.opcode == .text || header.opcode == .binary) && !header.fin
+            else !(header.opcode == .continuation && header.fin)
+          let nextFragmentTextUtf8? :=
+            if !fragmentedMessage then
+              if (header.opcode == .text || header.opcode == .binary) && !header.fin then
+                if header.opcode == .text && !header.rsv1 then checkedState? else none
+              else fragmentTextUtf8?
+            else if header.opcode == .continuation then
+              if header.fin then none
+              else if fragmentTextUtf8?.isSome then checkedState?
+              else fragmentTextUtf8?
+            else fragmentTextUtf8?
+          -- Close is terminal for this transport chunk. No following byte
+          -- may replace its exact reply with a later protocol failure.
+          if header.opcode == .close then
+            finishFeed role limits allowRsv1 validateTextPayload bytes offset frames
+              nextFragmented nextFragmentTextUtf8? none 0 none
+          else
+            feedFrames role limits allowRsv1 validateTextPayload bytes offset frames
+              nextFragmented nextFragmentTextUtf8? none 0
+
 /-- Consume a transport chunk without losing the valid prefix when a later
 frame in the same chunk is malformed. An incomplete suffix is retained once,
 and uncompressed text is optionally checked as payload bytes become available. -/
-def feedBatch (decoder : Decoder) (chunk : ByteArray) : FeedResult := Id.run do
-  let role := decoder.role
-  let limits := decoder.limits
-  let allowRsv1 := decoder.allowRsv1
-  let validateTextPayload := decoder.validateTextPayload
-  -- Compiled `ByteArray.append` grows geometrically when this retained buffer
-  -- is uniquely owned, which is the normal streaming use of this API.
+def feedBatch (decoder : Decoder) (chunk : ByteArray) : FeedResult :=
+  -- Compiled ByteArray.append grows geometrically for uniquely owned buffers.
   let bytes := decoder.buffered.append chunk
-  let mut offset := 0
-  let mut frames : Array Frame := #[]
-  let mut fragmentedMessage := decoder.fragmentedMessage
-  let mut fragmentTextUtf8? := decoder.fragmentTextUtf8?
-  let mut partialTextUtf8? := decoder.partialTextUtf8?
-  let mut partialTextBytes := decoder.partialTextBytes
-  let mut terminalError? : Option Error := none
-  let mut done := false
-  while !done && terminalError?.isNone do
-    match decodeHeader role limits allowRsv1 bytes offset with
-    | .error error =>
-        terminalError? := some error
-    | .ok .needMore =>
-        done := true
-    | .ok (.ready header) =>
-        let payloadStart := offset + header.headerLength
-        let availablePayload := min header.payloadLength (bytes.size - payloadStart)
-        let complete := availablePayload == header.payloadLength
-        let validationState? := match partialTextUtf8? with
-          | some state => some state
-          | none => textValidationBase? validateTextPayload fragmentedMessage
-              fragmentTextUtf8? header
-        let validatedBytes := if partialTextUtf8?.isSome then
-            min partialTextBytes availablePayload
-          else 0
-        let available := payloadSlice header bytes payloadStart validatedBytes availablePayload
-        let checkedStateResult : Except Error (Option Utf8.State) :=
-          match validationState? with
-          | none => .ok none
-          | some state => some <$> Utf8.feed state available
-        match checkedStateResult with
-        | .error error =>
-            terminalError? := some error
-        | .ok checkedState? =>
-            if !complete then
-              partialTextUtf8? := checkedState?
-              partialTextBytes := if checkedState?.isSome then availablePayload else 0
-              done := true
-            else
-              let finishResult : Except Error Unit :=
-                match checkedState? with
-                | some state => if header.fin then Utf8.finish state else .ok ()
-                | none => .ok ()
-              match finishResult with
-              | .error error =>
-                  terminalError? := some error
-              | .ok _ =>
-                  let payload := payloadSlice header bytes payloadStart 0 header.payloadLength
-                  let frame : Frame := {
-                    fin := header.fin, rsv1 := header.rsv1,
-                    opcode := header.opcode, payload
-                  }
-                  frames := frames.push frame
-                  offset := payloadStart + header.payloadLength
-                  partialTextUtf8? := none
-                  partialTextBytes := 0
-                  if !fragmentedMessage then
-                    match header.opcode with
-                    | .text | .binary =>
-                        if !header.fin then
-                          fragmentedMessage := true
-                          fragmentTextUtf8? :=
-                            if header.opcode == .text && !header.rsv1 then checkedState?
-                            else none
-                    | _ => pure ()
-                  else
-                    match header.opcode with
-                    | .continuation =>
-                        if header.fin then
-                          fragmentedMessage := false
-                          fragmentTextUtf8? := none
-                        else if fragmentTextUtf8?.isSome then
-                          fragmentTextUtf8? := checkedState?
-                    | _ => pure ()
-                  -- Close is terminal for the current protocol read. Retain,
-                  -- but do not inspect, coalesced bytes that follow it.
-                  if header.opcode == .close then done := true
-  let buffered := retainedSuffix bytes offset
-  {
-    decoder := {
-      role, limits, allowRsv1, validateTextPayload, buffered,
-      fragmentedMessage, fragmentTextUtf8?, partialTextUtf8?, partialTextBytes
-    }
-    frames
-    error? := terminalError?
-  }
+  feedFrames decoder.role decoder.limits decoder.allowRsv1 decoder.validateTextPayload
+    bytes 0 #[] decoder.fragmentedMessage decoder.fragmentTextUtf8?
+    decoder.partialTextUtf8? decoder.partialTextBytes
 
 /-- Consume an arbitrary transport chunk. Completed frames are returned in
 wire order and an incomplete suffix is retained exactly for the next call.
@@ -324,9 +353,23 @@ private def appendUInt64 (out : ByteArray) (length : Nat) : ByteArray :=
   (#[56, 48, 40, 32, 24, 16, 8, 0] : Array Nat).foldl
     (fun out shift => out.push (UInt8.ofNat (length >>> shift))) out
 
-/-- Encode one frame. The caller supplies a fresh unpredictable key for every
-client frame; a server frame must use `none`. -/
-def encode (role : Role) (maskKey? : Option UInt32) (frame : Frame) : Except Error ByteArray := do
+@[inline] private def appendHeaderBytes (wire : ByteArray) (first : UInt8)
+    (maskBit length : Nat) : ByteArray := Id.run do
+  let mut out := wire.push first
+  if length <= 125 then
+    out := out.push (UInt8.ofNat (maskBit + length))
+  else if length <= 65535 then
+    out := appendUInt16 (out.push (UInt8.ofNat (maskBit + 126))) length
+  else
+    out := appendUInt64 (out.push (UInt8.ofNat (maskBit + 127))) length
+  return out
+
+/-- Append one encoded frame to an owned accumulator. All frame validation
+precedes the first append. The caller supplies a fresh unpredictable mask key
+for every client frame; server frames require `none`. Shared input buffers keep
+the normal ByteArray copy-on-write behavior. -/
+@[noinline] def encodeInto (wire : ByteArray) (role : Role) (maskKey? : Option UInt32)
+    (frame : Frame) : Except Error ByteArray := do
   if frame.opcode.control && (!frame.fin || frame.payload.size > 125) then
     throw (Error.invalidArgument "invalid WebSocket control frame")
   if frame.rsv1 && (frame.opcode.control || frame.opcode == .continuation) then
@@ -338,13 +381,7 @@ def encode (role : Role) (maskKey? : Option UInt32) (frame : Frame) : Except Err
   let first := UInt8.ofNat
     ((if frame.fin then 0x80 else 0) + (if frame.rsv1 then 0x40 else 0) + frame.opcode.toNat)
   let maskBit := if maskKey?.isSome then 0x80 else 0
-  let mut out := ByteArray.empty.push first
-  if frame.payload.size <= 125 then
-    out := out.push (UInt8.ofNat (maskBit + frame.payload.size))
-  else if frame.payload.size <= 65535 then
-    out := appendUInt16 (out.push (UInt8.ofNat (maskBit + 126))) frame.payload.size
-  else
-    out := appendUInt64 (out.push (UInt8.ofNat (maskBit + 127))) frame.payload.size
+  let out := appendHeaderBytes wire first maskBit frame.payload.size
   match maskKey? with
   | none => pure (out.append frame.payload)
   | some key =>
@@ -354,5 +391,10 @@ def encode (role : Role) (maskKey? : Option UInt32) (frame : Frame) : Except Err
         |>.push (key >>> 8).toUInt8
         |>.push key.toUInt8
       pure (maskedHeader.append (applyMask key frame.payload))
+
+/-- Encode one frame. The caller supplies a fresh unpredictable key for every
+client frame; a server frame must use `none`. -/
+def encode (role : Role) (maskKey? : Option UInt32) (frame : Frame) : Except Error ByteArray :=
+  encodeInto ByteArray.empty role maskKey? frame
 
 end Ws.Frame

@@ -86,11 +86,74 @@ private def claimFinish (state : Std.Mutex SendState)
             phase := .finishing, active := true, pending? := some completion }
           pure .claimed
 
+/-- Build the shared registered readiness/receive race with an explicitly
+chosen initial action. Plain's indefinite wait supplies `pure none`; public
+polling supplies the existing probe without duplicating read ownership logic. -/
+private def recvSelectorWithTry (socket : TCP.Socket.Client) (size : UInt64)
+    (tryReceive : Async (Option (Option ByteArray))) : Selector (Option ByteArray) := {
+  tryFn := tryReceive
+  registerFn := fun waiter => do
+    let readable ← socket.native.waitReadable
+    -- Starting a native read can lock the libuv loop. Keep this callback on
+    -- its normal worker instead of running inline on the readiness producer.
+    BaseIO.chainTask readable.result? fun
+      | none => pure ()
+      | some readiness =>
+        waiter.race (pure ()) fun winner => do
+          match readiness with
+          | .error error => winner.resolve (.error error)
+          | .ok _ =>
+            match ← (socket.native.recv? size).toBaseIO with
+            | .error error => winner.resolve (.error error)
+            | .ok pending =>
+              -- Capture only result?, not the native Promise: cancellation
+              -- drops the latter and must still make the callback observe none.
+              BaseIO.chainTask (sync := true) pending.result? fun
+                | some result => winner.resolve result
+                | none => winner.resolve (.error (IO.userError
+                    "the promise linked to the Async was dropped"))
+  unregisterFn := socket.native.cancelRecv
+}
+
+/-- A cancellable TCP selector without the pinned Std selector's blocking
+`Async.block` bridge. Readability claims the selector before starting the native
+read, so losing cancellation never consumes input. Exactly one receive owner
+may use this socket, as with the public TCP receive APIs. -/
+def recvSelector (socket : TCP.Socket.Client) (size : UInt64) : Selector (Option ByteArray) :=
+  recvSelectorWithTry socket size do
+    let readable ← socket.native.waitReadable
+    if ← readable.isResolved then
+      -- The read is a separate libuv request even after readiness. Await its
+      -- promise cooperatively instead of blocking a scheduler worker.
+      let bytes ← socket.recv? size
+      return some bytes
+    else
+      socket.native.cancelRecv
+      return none
+
+/-- Internal to Plain's indefinite receive/terminal-abort wait. Skip the
+speculative readiness probe and go directly to the existing registered race.
+The public selector retains its polling behavior for HTTP/timeouts/tryOne.
+If abort is already sticky, it wins before any native read is registered. -/
+private def recvWaitSelector (socket : TCP.Socket.Client) (size : UInt64) :
+    BaseIO (Selector (Option ByteArray)) := do
+  let registered ← IO.mkRef false
+  let selector := recvSelectorWithTry socket size (pure none)
+  return { selector with
+    registerFn := fun waiter => do
+      selector.registerFn waiter
+      registered.set true
+    unregisterFn := do
+      -- Selectable.one also cleans up skipped and failed registrations. A
+      -- rejected waitReadable leaves the socket's existing read owner intact.
+      if ← registered.get then selector.unregisterFn }
+
 private def recv (socket : TCP.Socket.Client) (config : Config)
     (abortToken : Std.CancellationToken) : Async (Except Failure (Option ByteArray)) := do
   try
+    let read ← recvWaitSelector socket config.readSize
     let event : ReadEvent ← Selectable.one #[
-      Selectable.case (socket.recvSelector config.readSize) fun bytes =>
+      Selectable.case read fun bytes =>
         pure (ReadEvent.received bytes),
       Selectable.case abortToken.selector fun _ => pure ReadEvent.cancelled
     ]
@@ -113,10 +176,26 @@ private def completeWrite (state : Std.Mutex SendState) (request : WriteRequest)
       set { current with phase, active := false, pending? := none }
   request.completion.resolve result
 
+/-- A completed task is safe to read immediately. Pending tasks keep a cheap,
+nonblocking result conversion on their producer thread instead of scheduling a
+separate task only to wrap the value in `Except.ok`. -/
+private def awaitReady (task : Task α) : Async α := do
+  if ← IO.hasFinished task then return task.get
+  Async.ofAsyncTask (task.map (sync := true) Except.ok)
+
+private def recvReady (requests : Std.CloseableChannel α) : Async (Option α) := do
+  if let some value ← requests.tryRecv then return some value
+  awaitReady (← requests.recv)
+
+private def sendReady (requests : Std.CloseableChannel α) (value : α) :
+    Async (Except Std.CloseableChannel.Error Unit) := do
+  if ← requests.trySend value then return .ok ()
+  awaitReady (← requests.send value)
+
 private partial def writerLoop (socket : TCP.Socket.Client)
     (state : Std.Mutex SendState) (requests : Std.CloseableChannel WriteRequest) :
     Async Unit := do
-  match ← await (← requests.recv) with
+  match ← recvReady requests with
   | none => pure ()
   | some request =>
       let result : Except Failure Unit ← try
@@ -155,17 +234,17 @@ private def submit (state : Std.Mutex SendState)
       | .send _ => pure (.error (Failure.closed "transport send direction is closed"))
   | .aborted => pure (.error (Failure.cancelled "transport was cancelled"))
   | .waiting pending =>
-      match ← Async.ofTask pending.result? with
+      match ← awaitReady pending.result? with
       | some result => pure result
       | none => pure (.error (Failure.closed "transport writer completion was dropped"))
   | .claimed =>
-      match (← (Std.CloseableChannel.Sync.send requests { operation, completion }).toBaseIO) with
+      match ← sendReady requests { operation, completion } with
       | .error _ =>
           let failure := Failure.closed "transport writer is closed"
           completeWrite state { operation, completion } (.error failure)
           pure (.error failure)
       | .ok _ =>
-          match ← Async.ofTask completion.result? with
+          match ← awaitReady completion.result? with
           | some result => pure result
           | none => pure (.error (Failure.closed "transport writer completion was dropped"))
 

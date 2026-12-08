@@ -1,6 +1,7 @@
 module
 
 public import Ws.Basic
+public import Ws.Internal.Utf8
 
 public section
 
@@ -76,8 +77,46 @@ def feedByte (state : State) (byte : UInt8) : Except Error State := do
         remaining, codepoint, nextMinimum := 0x80, nextMaximum := 0xbf
       }
 
+/-- Consume at most three original continuation transitions, preserving their
+exact errors. After canonical completion, strict suffix success returns canonical.
+On failure skip only its validated ASCII prefix, then fold from that reported
+boundary; on exhaustion or lack of fuel, fold from the current offset.
+The sole caller starts offset 0 with remaining 1..3, so offsets stay in 0..3. -/
+@[noinline] private def feedRepaired (fuel : Nat) (state : State)
+    (bytes : @& ByteArray) (offset : Nat) : Except Error State :=
+  if state.complete then
+    let resumeOffset := (Ws.Internal.Utf8.validatedPrefixEnd bytes offset.toUSize).toNat
+    if resumeOffset == bytes.size then .ok {}
+    else bytes.foldlM (init := state) (start := resumeOffset) feedByte
+  else
+    match fuel with
+    | 0 => bytes.foldlM (init := state) (start := offset) feedByte
+    | fuel + 1 =>
+      if h : offset < bytes.size then
+        match feedByte state bytes[offset] with
+        | .error error => .error error
+        | .ok next => feedRepaired fuel next bytes (offset + 1)
+      else bytes.foldlM (init := state) (start := offset) feedByte
+termination_by fuel
+
+/-- Keep partial-state repair off the complete-state fast path. State transfers
+through original transitions; fallback resumes from the current byte with its
+corresponding state, without replaying already consumed bytes. -/
+@[noinline] private def feedCold (state : State) (bytes : ByteArray) : Except Error State :=
+  if 0 < state.remaining && state.remaining <= 3 &&
+      state.remaining + 8 <= bytes.size then
+    feedRepaired 3 state bytes 0
+  else bytes.foldlM (init := state) feedByte
+
 def feed (state : State) (bytes : ByteArray) : Except Error State := do
-  bytes.foldlM (init := state) feedByte
+  -- Empty input preserves every state field, including a caller-supplied
+  -- complete state that has not been canonicalized by a nonempty feed.
+  if bytes.isEmpty then return state
+  -- Complete valid chunks need no incremental state allocation per byte.
+  -- A partial chunk or invalid input still uses the original state machine,
+  -- preserving continuation bounds, partial states and exact error details.
+  if state.complete && Ws.Internal.Utf8.validate bytes then return {}
+  feedCold state bytes
 
 def finish (state : State) : Except Error Unit := do
   unless state.complete do

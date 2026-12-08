@@ -509,6 +509,40 @@ def forcedAdmissionCancellationTest : IO Unit := Async.block do
   Connection.requestAbort client
   discard <| Connection.wait client
 
+def cooperativeBatchTest : IO Unit := Async.block do
+  let transport ← link
+  let config : Connection.Config := { fragmentSize := 3 }
+  let client ← takeStart "cooperative client" (← Connection.start .client transport.client config)
+  let server ← takeStart "cooperative server" (← Connection.start .server transport.server config)
+  let active ← Std.CancellationToken.new
+  let cancelled ← Std.CancellationToken.new
+  cancelled.cancel
+  for (sender, receiver, capture) in #[
+      (client, server, transport.clientWire), (server, client, transport.serverWire)] do
+    expect (← Connection.tryReceiveCooperatively receiver active).isNone
+      "idle cooperative probe reported an event"
+    let texts := #["", "fragmented 🦀", "tail"]
+    takeSend "text batch" (← Connection.sendTextBatchCooperatively sender texts)
+    expect ((← capture.get).size == 1) "batch did not use one transport write"
+    match ← Connection.tryReceiveCooperatively receiver cancelled with
+    | some (.error error) => expect (error.kind == .cancelled) "wrong probe cancellation error"
+    | _ => throw (IO.userError "cancelled probe consumed a batch event")
+    for text in texts do
+      match ← takeReceive "batch event" (← Connection.receiveCooperatively receiver active) with
+      | some (.message message) =>
+          expect (message.kind == .text && message.data == text.toUTF8) "batch lost a message boundary"
+      | _ => throw (IO.userError "missing text from batch")
+    match ← Connection.sendTextBatchCooperatively sender (Array.replicate 65 "") with
+    | .error error => expect (error.kind == .invalidArgument) "wrong batch budget error"
+    | .ok _ => throw (IO.userError "over-budget batch succeeded")
+    expect ((← capture.get).size == 1) "rejected batch wrote a prefix"
+    takeSend "individual fallback" (← Connection.sendTextCooperatively sender "ok")
+    match ← takeReceive "fallback event" (← Connection.receiveCooperatively receiver active) with
+    | some (.message message) => expect (message.data == "ok".toUTF8) "fallback text changed"
+    | _ => throw (IO.userError "individual fallback did not reach peer")
+  discard <| Connection.close client
+  discard <| Connection.wait server
+
 def main : IO Unit := do
   cleanPairTest
   timeoutTest
@@ -522,4 +556,5 @@ def main : IO Unit := do
   fragmentedCloseRaceTest
   pongAfterLocalCloseTest
   forcedAdmissionCancellationTest
+  cooperativeBatchTest
   IO.println "connection lifecycle tests passed"

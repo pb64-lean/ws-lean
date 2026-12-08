@@ -168,6 +168,28 @@ def plainFinishIdempotencyTest : IO Unit := do
     stream.retire
     try peer.shutdown catch _ => pure ()
 
+def plainRegistrationKeepsExistingReadTest : IO Unit := do
+  let (client, peer) ← loopback
+  let stream ← Transport.Plain.ofSocket client
+  Async.block do
+    let owner ← Async.toIO (client.recv? 1)
+    try
+      let competing ← Async.toIO stream.recv?
+      expect (← waitTaskWithin competing 1000) "competing receive did not return a registration error"
+      match ← Async.ofAsyncTask competing with
+      | .error error => expect (error.kind == .io) "competing receive lost the native error"
+      | .ok _ => throw (IO.userError "two reads acquired the same socket")
+      let byte := ByteArray.mk #[42]
+      peer.send byte
+      expect (← waitTaskWithin owner 1000) "the existing read did not settle"
+      expect ((← Async.ofAsyncTask owner) == some byte)
+        "failed Plain registration cancelled the existing read"
+    finally
+      client.native.cancelRecv
+      stream.abort
+      stream.retire
+      try peer.shutdown catch _ => pure ()
+
 def retirePlainConnection (listener : TCP.Socket.Server) (address : SocketAddress) : IO Unit := do
   let accepted ← Async.toIO listener.accept
   let client ← TCP.Socket.Client.mk
@@ -211,5 +233,6 @@ def main : IO Unit := do
   peerResetPropagationTest
   plainTransportTest
   plainFinishIdempotencyTest
+  plainRegistrationKeepsExistingReadTest
   repeatedPlainRetirementTest
   IO.println "transport lifecycle tests passed"
