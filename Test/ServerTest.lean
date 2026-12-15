@@ -269,6 +269,40 @@ def invalidPolicyRejectionTest : IO Unit := do
   expect (text.startsWith "HTTP/1.1 500 ")
     "invalid policy rejection did not fall back to status 500"
 
+def rejectionRetirementTests : IO Unit := do
+  for stall in [true, false] do
+    let transport ← memoryStream (some (requestWire "Sec-WebSocket-Version: 13\r\n"))
+    let release : IO.Promise Unit ← IO.Promise.new
+    let reported ← IO.mkRef (#[] : Array Server.ErrorKind)
+    let stream := { transport.stream with
+      abortImpl := do
+        transport.stream.abort
+        release.resolve ()
+      retireImpl := fun _ => do
+        transport.stream.retire
+        if stall then
+          discard <| Async.ofTask release.result?
+        else
+          throw (IO.userError "retirement failed") }
+    let task ← Async.toIO <| Server.handleHttp1 stream
+      (fun _ => pure (.reject {})) (fun _ => pure ()) {
+        retirementTimeoutMs := 25
+        onError := fun error => reported.modify (·.push error.kind)
+      }
+    let completed ← Async.block (awaitFinished task 500)
+    release.resolve ()
+    expect completed "HTTP/1 rejection retirement exceeded its deadline"
+    let expected := if stall then Server.ErrorKind.timeout else .transport
+    let .error error ← Async.block (Async.ofAsyncTask task)
+      | throw (IO.userError "HTTP/1 rejection succeeded despite retirement failure")
+    expect (error.kind == expected) "HTTP/1 rejection returned the wrong retirement error"
+    expect ((← reported.get) == #[expected])
+      "HTTP/1 rejection did not report the retirement error exactly once"
+    expect ((← rejectionText transport).startsWith "HTTP/1.1 403 ")
+      "retirement failure changed the HTTP/1 rejection"
+    expect ((← transport.aborts.get) == 1 && (← transport.retirements.get) == 1)
+      "failed rejection retirement did not abort exactly once"
+
 def parsedHeadTests : IO Unit := do
   let .ok (.done head remaining) := (Handshake.Http1.Parser.request {}).feed
       ((requestWire "Sec-WebSocket-Version: 13\r\n") ++ "coalesced".toUTF8)
@@ -287,6 +321,17 @@ def parsedHeadTests : IO Unit := do
   expect result.isOk "parsed opening rejection did not complete"
   expect ((← seen.get) && (← reads.get) == 0) "parsed opening read the transport before policy rejection"
   expect ((← rejectionText transport).startsWith "HTTP/1.1 403 ") "parsed opening emitted wrong status"
+  expect ((← transport.aborts.get) == 0 && (← transport.retirements.get) == 1)
+    "successful rejection aborted the writer before retirement"
+  let failed ← memoryStream none
+  let failedStream := { failed.stream with
+    finishSendImpl := fun _ => pure (.error (Transport.Failure.closed "finish failed")) }
+  let result ← Async.block <| Server.handleHttp1Request failedStream head
+    (fun _ => pure (.reject {})) (fun _ => pure ())
+  expect (result matches .error { kind := .transport, .. })
+    "failed rejection shutdown did not report a transport error"
+  expect ((← failed.aborts.get) == 1 && (← failed.retirements.get) == 1)
+    "failed rejection shutdown did not abort and retire the transport"
   let limited ← memoryStream none
   let reached ← IO.mkRef false
   let rejected ← Async.block <| Server.handleHttp1Request limited.stream head
@@ -330,6 +375,7 @@ def main : IO Unit := do
   http2RejectionOctetsTest
   openingDeadlineTests
   invalidPolicyRejectionTest
+  rejectionRetirementTests
   parsedHeadTests
   exactWireLimitTest
   IO.println "server opening tests passed"

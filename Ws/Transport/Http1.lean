@@ -20,6 +20,8 @@ structure UpgradeFailure where
   message : String
   transport? : Option Transport.Failure := none
   protocol? : Option Ws.Error := none
+  /-- Final HTTP status when a peer declined Upgrade with a complete response head. -/
+  rejectionStatus? : optParam (Option Nat) none := none
   deriving Inhabited, Repr
 
 private def transportFailure (failure : Transport.Failure) : UpgradeFailure :=
@@ -73,11 +75,6 @@ private def receiveHeadFrom (stream : ByteStream) (parser : Handshake.Http1.Pars
   | .ok (.done head remaining) =>
       pure (.ok (head, remaining, initial.size - remaining.size))
 
-private def responseStatus? (head : Handshake.Http1.Head) : Option Nat :=
-  match head.startLine with
-  | .response line => some line.status
-  | .request _ => none
-
 private partial def receiveSwitchingProtocols (stream : ByteStream)
     (offer : Handshake.Http1.ClientOffer) (limits : Limits) (initial : ByteArray)
     (informationalCount consumedBytes : Nat) :
@@ -91,8 +88,9 @@ private partial def receiveSwitchingProtocols (stream : ByteStream)
         pure (.error (protocolFailure (Ws.Error.handshake
           "HTTP informational responses exceed the configured handshake limit")))
       else
-        match responseStatus? head with
-        | some status =>
+        match head.startLine with
+        | .response line =>
+            let status := line.status
             if 100 <= status && status < 200 && status != 101 then
               if informationalCount >= 8 then
                 pure (.error (protocolFailure (Ws.Error.handshake
@@ -102,10 +100,15 @@ private partial def receiveSwitchingProtocols (stream : ByteStream)
                   (informationalCount + 1) total
             else
               match Handshake.Http1.validateServerResponse offer head with
-              | .error failure => pure (.error (protocolFailure failure))
+              | .error failure =>
+                  let rejectionStatus? :=
+                    if line.version.major == 1 && 200 <= status && status < 600 then
+                      some status
+                    else none
+                  pure (.error { protocolFailure failure with rejectionStatus? })
               | .ok accepted =>
                   pure (.ok (accepted, ← withInitialInbound stream remaining))
-        | none => pure (.error (protocolFailure
+        | .request _ => pure (.error (protocolFailure
             (Ws.Error.handshake "expected an HTTP response head")))
 
 /-- Send and validate an HTTP/1.1 Upgrade request. Bytes coalesced behind the

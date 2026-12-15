@@ -35,26 +35,47 @@ private inductive FinishClaim where
   | completed (result : Except Failure Unit)
   | aborted
 
+private def cancelled := Failure.cancelled "TLS transport was cancelled"
+private def writerFailed := Failure.closed "TLS record writer failed"
+
 private partial def recvPlaintext (socket : TCP.Socket.Client) (readSize : UInt64)
     (feedInbound : ByteArray → IO (Option ByteArray))
-    (writerFailure : Selector Unit) (abortToken : Std.CancellationToken) :
+    (isPeerClosed : IO Bool) (receiveEOF : IO Unit)
+    (writerFailure? : IO (Option IO.Error)) (writerFailure : Selector Unit)
+    (abortToken : Std.CancellationToken) :
     Async (Except Failure (Option ByteArray)) := do
   try
-    let event : ReadEvent ← Selectable.one #[
-      Selectable.case (socket.recvSelector readSize) fun bytes => pure (.received bytes),
-      Selectable.case abortToken.selector fun _ => pure .cancelled,
-      Selectable.case writerFailure fun _ => pure .writerFailed
-    ]
+    -- Local termination also sets peerClosed. Preserve the local cause.
+    if ← abortToken.isCancelled then return .error cancelled
+    if (← writerFailure?).isSome then return .error writerFailed
+    -- The last plaintext (including handshake leftovers) and close_notify
+    -- can arrive in one read. Don't wait for a TCP FIN after delivering it.
+    let event : ReadEvent ← if ← isPeerClosed then pure (.received none) else
+      Selectable.one #[
+        Selectable.case (socket.recvSelector readSize) fun bytes => pure (.received bytes),
+        Selectable.case abortToken.selector fun _ => pure .cancelled,
+        Selectable.case writerFailure fun _ => pure .writerFailed
+      ]
     match event with
-    | .cancelled => pure (.error (Failure.cancelled "TLS transport was cancelled"))
-    | .writerFailed => pure (.error (Failure.closed "TLS record writer failed"))
-    | .received none => pure (.ok none)
+    | .cancelled => pure (.error cancelled)
+    | .writerFailed => pure (.error writerFailed)
+    | .received none =>
+        -- Only an authenticated close is EOF. The session also invalidates
+        -- the traffic keys and stops its writer on truncation (RFC 8446 §6.1).
+        try
+          receiveEOF
+          pure (.ok none)
+        catch _ =>
+          if ← abortToken.isCancelled then return .error cancelled
+          if (← writerFailure?).isSome then return .error writerFailed
+          pure (.error (Failure.protocol "TLS peer closed TCP connection without close_notify"))
     | .received (some bytes) =>
         match ← feedInbound bytes with
         | none => pure (.ok none)
         | some plaintext =>
             if plaintext.isEmpty then
-              recvPlaintext socket readSize feedInbound writerFailure abortToken
+              recvPlaintext socket readSize feedInbound isPeerClosed receiveEOF
+                writerFailure? writerFailure abortToken
             else
               pure (.ok (some plaintext))
   catch error =>
@@ -77,18 +98,20 @@ private def awaitFinish (completion : IO.Promise (Except Failure Unit)) :
   | some result => pure result
   | none => pure (.error (Failure.closed "TLS close_notify completion was dropped"))
 
-private def finishSend (state : Std.Mutex FinishState) (requested : IO.Promise Bool) :
-    Async (Except Failure Unit) := do
+private def finishSend (state : Std.Mutex FinishState) (requested : IO.Promise Bool)
+    (checkFinish : IO (Except Failure Unit)) : Async (Except Failure Unit) := do
   match ← claimFinish state with
   | .waiting completion => awaitFinish completion
-  | .completed result => pure result
-  | .aborted => pure (.error (Failure.cancelled "TLS transport was cancelled"))
+  -- A later fatal read or writer failure invalidates a cached success.
+  | .completed (.ok _) => checkFinish
+  | .completed (.error error) => pure (.error error)
+  | .aborted => pure (.error cancelled)
   | .elected completion =>
       discard <| requested.resolve true
       awaitFinish completion
 
 private def finishOwner (state : Std.Mutex FinishState) (requested : IO.Promise Bool)
-    (closeNotify : IO Unit) : Async Unit := do
+    (closeNotify : IO Unit) (checkFinish : IO (Except Failure Unit)) : Async Unit := do
   match ← Async.ofTask requested.result? with
   | none | some false => pure ()
   | some true =>
@@ -99,7 +122,7 @@ private def finishOwner (state : Std.Mutex FinishState) (requested : IO.Promise 
       if shouldRun then
         let result : Except Failure Unit ← try
           closeNotify
-          pure (.ok ())
+          checkFinish
         catch error =>
           pure (.error (Failure.io "TLS close_notify" error))
         let (completion?, published) ← state.atomically do
@@ -108,7 +131,7 @@ private def finishOwner (state : Std.Mutex FinishState) (requested : IO.Promise 
               set (FinishState.finished result)
               pure (some completion, result)
           | .aborted =>
-              pure (none, .error (Failure.cancelled "TLS transport was cancelled"))
+              pure (none, .error cancelled)
           | .finished previous => pure (none, previous)
           | .open => pure (none, result)
         if let some completion := completion? then completion.resolve published
@@ -125,46 +148,60 @@ private def abortFinish (state : Std.Mutex FinishState) : IO Unit := do
     | .finished _ => pure none
     | .aborted => pure none
   if let some completion := completion? then
-    completion.resolve (.error (Failure.cancelled "TLS transport was cancelled"))
+    completion.resolve (.error cancelled)
 
 private def make (socket : TCP.Socket.Client) (initialInbound : ByteArray)
     (feedInbound : ByteArray → IO (Option ByteArray))
+    (isPeerClosed : IO Bool) (receiveEOF : IO Unit)
     (sendAcknowledged : ByteArray → Async Unit)
-    (closeNotify : IO Unit) (abortSession : IO Unit) (closeSession : Async Unit)
-    (writerFailure : Selector Unit) (config : Config) : IO ByteStream := do
+    (closeNotify : IO Unit) (localClosedCleanly : IO Bool)
+    (abortSession : IO Unit) (retireSession : Async Unit)
+    (writerFailure? : IO (Option IO.Error)) (writerFailure : Selector Unit)
+    (config : Config) : IO ByteStream := do
   let config := if config.readSize == 0 then { config with readSize := 1 } else config
   let pending ← IO.mkRef (if initialInbound.isEmpty then none else some initialInbound)
   let abortToken ← Std.CancellationToken.new
   let finishState ← Std.Mutex.new FinishState.open
   let finishRequested ← IO.Promise.new
-  let finishTask ← Async.toIO (finishOwner finishState finishRequested closeNotify)
+  -- Session.closeNotify is best effort and absorbs connectionClosed. A
+  -- fatal session also sets localClosed, even when no alert was queued.
+  let checkFinish : IO (Except Failure Unit) := do
+    if (← writerFailure?).isSome then return .error writerFailed
+    unless ← localClosedCleanly do
+      return .error (Failure.closed "TLS send side did not close cleanly")
+    pure (.ok ())
+  let finishTask ← Async.toIO (finishOwner finishState finishRequested closeNotify checkFinish)
+  let stop : IO Unit := do
+    discard <| Http2.CancellationToken.cancel abortToken
+    pending.set none
+    abortFinish finishState
+    discard <| finishRequested.resolve false
   pure {
     version := .http1
     recvImpl := fun _ => do
+      if ← abortToken.isCancelled then return .error cancelled
       match ← pending.modifyGet fun current => (current, none) with
       | some bytes => pure (.ok (some bytes))
-      | none => recvPlaintext socket config.readSize feedInbound writerFailure abortToken
+      | none =>
+          recvPlaintext socket config.readSize feedInbound isPeerClosed receiveEOF
+            writerFailure? writerFailure abortToken
     sendImpl := fun bytes => do
       try
         sendAcknowledged bytes
         pure (.ok ())
       catch error =>
         pure (.error (Failure.io "TLS send" error))
-    finishSendImpl := fun _ => finishSend finishState finishRequested
+    finishSendImpl := fun _ => finishSend finishState finishRequested checkFinish
     abortImpl := do
-      discard <| Http2.CancellationToken.cancel abortToken
-        (reason := Std.CancellationReason.cancel)
-      abortFinish finishState
-      discard <| finishRequested.resolve false
+      stop
       -- The session owns its record writer.  Stopping it synchronously wakes
       -- acknowledged sends without launching teardown that could outlive the
       -- connection owner's retained retirement action.
       abortSession
     retireImpl := fun _ => do
-      abortFinish finishState
-      discard <| finishRequested.resolve false
+      stop
       try Async.ofAsyncTask finishTask catch _ => pure ()
-      try closeSession catch _ => pure ()
+      retireSession
   }
 
 /-- Adapt a verified client TLS session for HTTP/1 WebSocket traffic.  The
@@ -172,14 +209,20 @@ selected ALPN must be checked by the caller before construction. -/
 def ofClientSession (session : Http2.Tls.ClientSession)
     (initialInbound : ByteArray := ByteArray.empty) (config : Config := {}) :
     IO ByteStream :=
-  make session.socket initialInbound session.feedInbound session.sendAcknowledged
-    session.closeNotify session.abort session.retireOwned session.writerFailureSelector config
+  make session.socket initialInbound session.feedInbound session.peerClosed session.receiveEOF
+    session.sendAcknowledged session.closeNotify (session.state.atomically do
+      let state ← get
+      pure (state.localClosed && !state.fatalClosed))
+    session.abort session.retireOwned session.writerFailure? session.writerFailureSelector config
 
 /-- Adapt an established server TLS session for HTTP/1 WebSocket traffic. -/
 def ofServerSession (session : Http2.Tls.ServerSession)
     (initialInbound : ByteArray := ByteArray.empty) (config : Config := {}) :
     IO ByteStream :=
-  make session.socket initialInbound session.feedInbound session.sendAcknowledged
-    session.closeNotify session.abort session.retireOwned session.writerFailureSelector config
+  make session.socket initialInbound session.feedInbound session.peerClosed session.receiveEOF
+    session.sendAcknowledged session.closeNotify (session.state.atomically do
+      let state ← get
+      pure (state.localClosed && !state.fatalClosed))
+    session.abort session.retireOwned session.writerFailure? session.writerFailureSelector config
 
 end Ws.Transport.Tls

@@ -154,9 +154,6 @@ private partial def awaitTimedTask (gate : Std.Mutex DeadlineGate)
     let now ← IO.monoMsNow
     if expiresAtMs <= now || (← deadlineExpired gate) then
       expireDeadline gate
-      -- A non-interruptible callback may settle later. Callers arrange for the
-      -- retained continuation to perform no further protocol-visible action.
-      IO.cancel task
       pure .expired
     else
       -- Polling with a short retained sleep avoids the losing full-duration
@@ -166,29 +163,30 @@ private partial def awaitTimedTask (gate : Std.Mutex DeadlineGate)
       awaitTimedTask gate task expiresAtMs
 
 private def boundedActionWithGate (gate : Std.Mutex DeadlineGate)
-    (milliseconds : Nat) (action : Async α) : Async (Timed α) := do
+    (milliseconds : Nat) (action : Async α) (onExpiry : IO Unit := pure ()) :
+    Async (Timed α) := do
   let expiresAtMs ← effectiveDeadline gate milliseconds
-  if ← deadlineExpired gate then return .expired
+  if ← deadlineExpired gate then
+    onExpiry
+    return .expired
   let actionTask ← Async.toIO do
     let value ← action
     pure ((← IO.monoMsNow), value)
-  if ← deadlineExpired gate then
+  let result ← if ← deadlineExpired gate then pure .expired else
+    awaitTimedTask gate actionTask expiresAtMs
+  if let .expired := result then
+    -- Wake obstructed transport writers before cancelling their retained owner.
+    onExpiry
     -- A non-interruptible callback may settle later. The shared gate prevents
     -- its retained continuation from committing an HTTP opening side effect.
     IO.cancel actionTask
-    pure .expired
-  else
-    awaitTimedTask gate actionTask expiresAtMs
+  pure result
 
 private def boundedWithGate (stream : Transport.ByteStream)
     (gate : Std.Mutex DeadlineGate) (milliseconds : Nat)
     (action : Async α) : Async (Timed α) := do
   try
-    match ← boundedActionWithGate gate milliseconds action with
-    | .completed value => pure (.completed value)
-    | .expired =>
-        stream.abort
-        pure .expired
+    boundedActionWithGate gate milliseconds action stream.abort
   catch error =>
     stream.abort
     throw error
@@ -198,9 +196,18 @@ private def bounded (stream : Transport.ByteStream) (milliseconds : Nat)
   let gate ← newDeadlineGate milliseconds
   boundedWithGate stream gate milliseconds action
 
-private def retireStream (stream : Transport.ByteStream) (config : Config) : Async Unit := do
+private def retireStream (stream : Transport.ByteStream) (config : Config) :
+    Async (Except Error Unit) := do
+  try
+    match ← bounded stream config.retirementTimeoutMs stream.retire with
+    | .completed () => pure (.ok ())
+    | .expired => pure (.error (failure .timeout "timed out retiring the HTTP/1 WebSocket stream"))
+  catch error =>
+    pure (.error (failure .transport (toString error)))
+
+private def abortAndRetire (stream : Transport.ByteStream) (config : Config) : Async Unit := do
   stream.abort
-  try discard <| bounded stream config.retirementTimeoutMs stream.retire catch _ => pure ()
+  discard <| retireStream stream config
 
 private structure Negotiated where
   parameters? : Option PerMessageDeflate.Parameters := none
@@ -278,28 +285,32 @@ private def rejectHttp1 (stream : Transport.ByteStream) (config : Config)
   let wire ← match buildHttp1Rejection rejection with
     | .ok wire => pure wire
     | .error error =>
-        retireStream stream config
+        abortAndRetire stream config
         return .error error
   let sent ← try
       boundedWithGate stream gate config.openingWriteTimeoutMs (stream.send wire)
     catch error =>
-      retireStream stream config
+      abortAndRetire stream config
       return .error (failure .transport (toString error))
   match sent with
   | .expired =>
-      retireStream stream config
+      abortAndRetire stream config
       pure (.error openingTimeoutError)
   | .completed (.error error) =>
-      retireStream stream config
+      abortAndRetire stream config
       pure (.error (failure .transport error.message))
   | .completed (.ok _) =>
       match ← boundedWithGate stream gate config.openingWriteTimeoutMs stream.finishSend with
       | .expired =>
-          retireStream stream config
+          abortAndRetire stream config
           pure (.error openingTimeoutError)
-      | .completed _ =>
+      | .completed (.error error) =>
+          abortAndRetire stream config
+          pure (.error (failure .transport error.message))
+      | .completed (.ok _) =>
+          -- TLS finishSend enqueues close_notify. Let retirement flush it
+          -- before shutting down TCP, subject to the usual retirement bound.
           retireStream stream config
-          pure (.ok ())
 
 private def validVersionToken (value : String) : Bool :=
   let bytes := value.toUTF8
@@ -334,7 +345,7 @@ private def runApplication (stream : Transport.ByteStream) (config : Config)
   let connection ← match started with
     | .ok connection => pure connection
     | .error error =>
-        retireStream stream config
+        abortAndRetire stream config
         return .error (failure .runtime error.message)
   let session : Session := {
     connection, request, subprotocol? := acceptance.subprotocol?,
@@ -360,7 +371,7 @@ private inductive Http1RejectOutcome where
 
 private inductive Http1Plan where
   | reject (rejection : Rejection) (outcome : Http1RejectOutcome)
-  | retire (error : Error)
+  | retire (error : Transport.Http1.UpgradeFailure)
   | accept (response : ByteArray) (opening : Http1Opening)
 
 /-- An external parser supplies normalized fields. Bound their serialized size
@@ -425,19 +436,22 @@ private def prepareHttp1 (stream : Transport.ByteStream) (policy : Policy)
         if error.kind == .handshake then
           return .reject { status := 400 } (.failed (ofUpgradeFailure error))
         else
-          return .retire (ofUpgradeFailure error)
+          return .retire error
   prepareHttp1Head stream raw policy context
 
 private def commitHttp1Plan (stream : Transport.ByteStream) (application : Application)
     (config : Config) (gate : Std.Mutex DeadlineGate) (plan : Http1Plan) :
     Async (Except Error Unit) := do
   if ← deadlineExpired gate then
-    retireStream stream config
+    abortAndRetire stream config
     return .error openingTimeoutError
   match plan with
   | .retire error =>
-      retireStream stream config
-      pure (.error error)
+      -- A clean TLS EOF still requires our close_notify, even if the peer
+      -- closed before sending a complete HTTP request.
+      if error.kind != .unexpectedEof then stream.abort
+      discard <| retireStream stream config
+      pure (.error (ofUpgradeFailure error))
   | .reject rejection outcome =>
       let sent ← rejectHttp1 stream config gate rejection
       match outcome with
@@ -454,10 +468,10 @@ private def commitHttp1Plan (stream : Transport.ByteStream) (application : Appli
       match ← boundedWithGate stream gate config.openingWriteTimeoutMs
           (stream.send response) with
       | .expired =>
-          retireStream stream config
+          abortAndRetire stream config
           pure (.error openingTimeoutError)
       | .completed (.error error) =>
-          retireStream stream config
+          abortAndRetire stream config
           pure (.error (failure .transport error.message))
       | .completed (.ok _) =>
           runApplication opening.stream config opening.request opening.acceptance
@@ -468,11 +482,11 @@ private def handleHttp1Owned (stream : Transport.ByteStream) (policy : Policy)
     (head : Option Handshake.Http1.Head := none) : Async (Except Error Unit) := do
   match validateConfig config with
   | .error error =>
-      retireStream stream config
+      abortAndRetire stream config
       return .error error
   | .ok _ => pure ()
   unless context.scheme == "http" || context.scheme == "https" do
-    retireStream stream config
+    abortAndRetire stream config
     return .error (failure .invalidArgument "HTTP/1 server scheme must be http or https")
   let gate ← newDeadlineGate config.openingTimeoutMs
   let prepare := match head with
@@ -485,7 +499,7 @@ private def handleHttp1Owned (stream : Transport.ByteStream) (policy : Policy)
             (.failed (failure .handshake "HTTP opening metadata exceeds configured limits")))
   match ← boundedWithGate stream gate config.openingTimeoutMs prepare with
   | .expired =>
-      retireStream stream config
+      abortAndRetire stream config
       pure (.error openingTimeoutError)
   | .completed plan => commitHttp1Plan stream application config gate plan
 
@@ -498,8 +512,7 @@ def handleHttp1 (stream : Transport.ByteStream) (policy : Policy)
     (application : Application) (config : Config := {}) (context : Http1Context := {}) :
     Async (Except Error Unit) := do
   let result ← try handleHttp1Owned stream policy application config context catch error =>
-    stream.abort
-    retireStream stream config
+    abortAndRetire stream config
     pure (.error (failure .runtime (toString error)))
   if let .error error := result then reportError config error
   pure result
@@ -510,8 +523,7 @@ def handleHttp1Request (stream : Transport.ByteStream) (head : Handshake.Http1.H
     (policy : Policy) (application : Application) (config : Config := {}) (context : Http1Context := {}) :
     Async (Except Error Unit) := do
   let result ← try handleHttp1Owned stream policy application config context (some head) catch error =>
-    stream.abort
-    retireStream stream config
+    abortAndRetire stream config
     pure (.error (failure .runtime (toString error)))
   if let .error error := result then reportError config error
   pure result

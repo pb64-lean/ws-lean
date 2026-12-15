@@ -943,7 +943,7 @@ private partial def awaitTaskWithin (task : AsyncTask α) (remainingMs : Nat) : 
 private def retire (runtime : Runtime) : Async Unit := do
   let task ← Async.toIO runtime.stream.retire
   if ← awaitTaskWithin task runtime.config.retireTimeoutMs then
-    try Async.ofAsyncTask task catch _ => pure ()
+    try Async.ofAsyncTask task catch _ => runtime.stream.abort
   else
     runtime.stream.abort
     -- The public pinned socket API cannot cancel an in-flight native write or
@@ -1100,7 +1100,6 @@ private partial def awaitAbortWork (reader : AsyncTask ReaderResult)
   else if remainingMs == 0 then
     unless readerDone do IO.cancel reader
     unless writerDone do IO.cancel writer
-    unless retirementDone do IO.cancel retirement
     pure { readerDone, writerDone, retirementDone }
   else
     let slice := min remainingMs 10
@@ -1112,7 +1111,11 @@ private def abortRuntime (runtime : Runtime) (reader : AsyncTask ReaderResult)
     (kind : TerminationKind) (detail? : Option String) :
     Async Termination := do
   runtime.state.atomically do modify fun state => { state with abortRequested := true }
-  runtime.stream.abort
+  -- EOF without WebSocket Close still stops both protocol workers. On
+  -- HTTP/1, let TLS retirement flush a reciprocal close_notify. HTTP/2
+  -- requires stream cancellation when the tunnel ended prematurely.
+  let gracefulEof := kind == .endOfStream && runtime.stream.version == .http1
+  unless gracefulEof do runtime.stream.abort
   signalCloseWritten runtime (.error {
     kind := if kind == .timeout then .timeout else .cancelled,
     message := detail?.getD "WebSocket connection was aborted" })
@@ -1126,12 +1129,16 @@ private def abortRuntime (runtime : Runtime) (reader : AsyncTask ReaderResult)
   IO.cancel reader
   IO.cancel writer
   let completed ← awaitAbortWork reader writer retirement runtime.config.retireTimeoutMs
+  if gracefulEof && !(completed.readerDone && completed.writerDone && completed.retirementDone) then
+    -- Wake any blocked transport writer before cancelling its retained join.
+    runtime.stream.abort
+  unless completed.retirementDone do IO.cancel retirement
   if completed.readerDone then
     try discard <| Async.ofAsyncTask reader catch _ => pure ()
   if completed.writerDone then
     try discard <| Async.ofAsyncTask writer catch _ => pure ()
   if completed.retirementDone then
-    try discard <| Async.ofAsyncTask retirement catch _ => pure ()
+    try discard <| Async.ofAsyncTask retirement catch _ => runtime.stream.abort
   -- An abandoned child still retains Runtime and may be synchronously inside
   -- zlib. Do not concurrently free its contexts; finalization occurs only
   -- after the native operation and retained task release them.
@@ -1181,8 +1188,11 @@ private def ownerLoop (runtime : Runtime) (reader : AsyncTask ReaderResult)
           | .deadline | .abort => none
         finishRuntime runtime deadline abortSignal .clean detail?
   | .reader .endOfStream =>
-      let timedOut ← runtime.state.atomically do pure (← get).closeTimedOut
-      if timedOut then
+      let state ← runtime.state.atomically do pure (← get)
+      if state.abortRequested then
+        abortRuntime runtime reader writer deadline abortSignal .aborted
+          (some "WebSocket connection was aborted")
+      else if state.closeTimedOut then
         abortRuntime runtime reader writer deadline abortSignal .timeout
           (some "WebSocket close handshake timed out")
       else

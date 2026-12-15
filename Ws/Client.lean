@@ -30,8 +30,35 @@ inductive TrustPolicy where
   | insecureSkipVerification
   deriving Inhabited, Repr, BEq, DecidableEq
 
+-- Preserve Security's structural equality without exporting instances on TLS
+-- keys. Identity has a private constructor, so compare its projections.
+open TLS13.X509 in
+private local instance : DecidableEq Tls.Identity := fun a b => by
+  letI : DecidableEq DER.TLV := by rintro ⟨⟩ ⟨⟩; simp; infer_instance
+  letI : DecidableEq AlgorithmIdentifier := by rintro ⟨⟩ ⟨⟩; simp; infer_instance
+  letI : DecidableEq RSAPublicKey := by rintro ⟨⟩ ⟨⟩; simp; infer_instance
+  letI : DecidableEq PublicKey := by
+    intro x y; cases x <;> cases y <;> simp <;> infer_instance
+  letI : DecidableEq SubjectPublicKeyInfo := by rintro ⟨⟩ ⟨⟩; simp; infer_instance
+  letI : DecidableEq HaclStar.RSA.CRT := by rintro ⟨⟩ ⟨⟩; simp; infer_instance
+  letI : DecidableEq HaclStar.RSA.Key := by rintro ⟨⟩ ⟨⟩; simp; infer_instance
+  letI : DecidableEq Tls.Signing.Key := by
+    intro x y; cases x <;> cases y <;> simp <;> infer_instance
+  exact decidable_of_iff (a.certificateChain = b.certificateChain ∧ a.purpose = b.purpose ∧
+    a.subjectPublicKeyInfo = b.subjectPublicKeyInfo ∧ a.signingKey = b.signingKey) (by
+      constructor
+      · rintro ⟨h₁, h₂, h₃, h₄⟩
+        cases a; cases b; simp only at *; subst_vars; rfl
+      · rintro rfl; exact ⟨rfl, rfl, rfl, rfl⟩)
+
+private local instance : Repr Tls.Identity where
+  reprPrec _ _ := "<redacted>"
+
 structure Security where
   trust : TrustPolicy := .system
+  /-- Optional client credentials for authenticated WSS. The constructor
+  default also keeps `Security.mk trust` valid. -/
+  identity : optParam (Option Tls.Identity) none := none
   deriving Inhabited, Repr, BEq, DecidableEq
 
 structure Config where
@@ -160,16 +187,19 @@ private def http2Config (config : Config) (address : Http2.NameResolver.Address)
   maxCompressedHeaderBlockSize := config.connection.limits.maxHandshakeBytes
 }
 
-private partial def awaitAsyncTaskWithin (task : AsyncTask α) (remainingMs : Nat) :
+private partial def awaitAsyncTaskWithin (task : AsyncTask α) (remainingMs : Nat)
+    (cancellation? : Option Std.CancellationToken := none) :
     Async Bool := do
   if ← IO.hasFinished task then
     pure true
   else if remainingMs == 0 then
     pure false
   else
+    if let some cancellation := cancellation? then
+      if (← IO.checkCanceled) || (← cancellation.isCancelled) then return false
     let slice := min remainingMs 10
     Std.Async.sleep (Std.Time.Millisecond.Offset.ofNat slice)
-    awaitAsyncTaskWithin task (remainingMs - slice)
+    awaitAsyncTaskWithin task (remainingMs - slice) cancellation?
 
 private partial def openingTransportOperation (stream : Transport.ByteStream)
     (cancellation : Std.CancellationToken)
@@ -286,12 +316,18 @@ private def withOpeningTimeout (milliseconds : Nat)
       pure none
   awaitOpening actionTask state cancellation caller? milliseconds
 
-private def retireStream (stream : Transport.ByteStream) : Async Unit := do
-  stream.abort
+private def retireStream (stream : Transport.ByteStream)
+    (gracefulUntil? : Option Std.CancellationToken := none) : Async Unit := do
+  let abort ← match gracefulUntil? with
+    | none => pure true
+    | some cancellation => pure ((← IO.checkCanceled) || (← cancellation.isCancelled))
+  if abort then stream.abort
   let task ← Async.toIO stream.retire
-  if ← awaitAsyncTaskWithin task 200 then
-    try Async.ofAsyncTask task catch _ => pure ()
+  if ← awaitAsyncTaskWithin task 200 (if abort then none else gracefulUntil?) then
+    try Async.ofAsyncTask task catch _ => stream.abort
   else
+    -- Wake an obstructed TLS writer before cancelling its retained join.
+    unless abort do stream.abort
     IO.cancel task
 
 private def startRuntime (stream : Transport.ByteStream) (config : Config)
@@ -331,7 +367,10 @@ private def openHttp1 (stream : Transport.ByteStream) (config : Config)
         return .error (ofProtocol error)
   match ← Transport.Http1.clientUpgrade stream offer config.connection.limits with
   | .error error =>
-      retireStream stream
+      -- A complete rejection or authenticated EOF still permits the TLS
+      -- writer to flush close_notify during retirement.
+      let graceful := error.rejectionStatus?.isSome || error.kind == .unexpectedEof
+      retireStream stream (if graceful then some cancellation else none)
       pure (.error (failure (if error.kind == .transport then .transport else .handshake)
         error.message))
   | .ok (accepted, stream) =>
@@ -452,15 +491,18 @@ private def trustAnchors (security : Security) : IO (Except Error (Option String
 
 private def tlsConfig (config : Config) (anchors? : Option String)
     (protocols : Array String) : Http2.Client.TlsConfig :=
-  let numericIdentity := (Std.Net.IPv4Addr.ofString config.endpoint.serverName).isSome ||
-    (Std.Net.IPv6Addr.ofString config.endpoint.serverName).isSome
+  let insecure := config.security.trust == .insecureSkipVerification
   {
-    serverName := if numericIdentity then none else some config.endpoint.serverName
+    -- Http2 sanitizes SNI independently, omitting IP literals and invalid DNS
+    -- names. Always verify the original DNS name or unbracketed IP address.
+    serverName := some config.endpoint.serverName
     verificationName := some config.endpoint.serverName
+    identity := config.security.identity
     alpnProtocols := protocols
+    requireAlpn := config.versionPolicy == .http2Only
     trustAnchorsPEM := anchors?
-    verifyHostname := config.security.trust != .insecureSkipVerification
-    insecureSkipVerification := config.security.trust == .insecureSkipVerification
+    verifyHostname := !insecure
+    insecureSkipVerification := insecure
   }
 
 private def openTlsHttp1 (bootstrap : Http2.Client.TlsBootstrap) (config : Config)
@@ -568,6 +610,8 @@ private def preflight (config : Config) : Except Error Unit := do
   if let .pem anchors := config.security.trust then
     if anchors.isEmpty then
       throw (failure .invalidArgument "TLS trust-anchor PEM must not be empty")
+  if config.security.identity.isSome && config.security.trust == .insecureSkipVerification then
+    throw (failure .invalidArgument "TLS client identity requires server verification")
   let offered ← extensions config.compression?
   let nonce := ByteArray.mk (Array.replicate 16 (0 : UInt8))
   let h1 ← match Handshake.Http1.ClientOffer.create config.endpoint nonce

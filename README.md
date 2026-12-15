@@ -82,10 +82,12 @@ completes. If a batch exceeds its frame or byte budget, or the connection
 negotiated compression, the call returns `invalidArgument` before writing.
 Callers can then retry with individual sends.
 
-`wss` uses system trust and verifies both the certificate chain and endpoint
-identity by default. A PEM trust-anchor string can be supplied with
-`TrustPolicy.pem`. `TrustPolicy.insecureSkipVerification` is an explicit test
-or diagnostic escape hatch and must not be used for production traffic.
+`wss` uses TLS 1.3 with system trust by default. Supply custom trust anchors
+with `TrustPolicy.pem`. For mutual TLS, pass a validated `Tls.Identity` with
+the `.clientAuth` purpose in `security := { identity := some identity }`.
+Client credentials require server verification. The client rejects an identity
+combined with `TrustPolicy.insecureSkipVerification`, which is intended only
+for testing and diagnostics.
 
 Compression is disabled unless the client supplies a `ClientOffer` and the
 server selects it. Once negotiated, messages at least `compressionThreshold`
@@ -134,15 +136,16 @@ def websocketOverHttp2 :
   Server.extendedConnectHandler policy echo
 ```
 
-For an accepted TLS HTTP/1 stream, pass
-`context := { scheme := "https" }`; TLS authentication and listener ownership
-remain with the accepting server. Each handler owns the accepted session until
-the application callback returns, then completes or aborts shutdown and
-retires the transport. Opening policy has a finite timeout, and HTTP/1 response
-writes have their own finite budget. A policy callback that ignores
-cancellation may continue computing after an opening timeout, but the handler
-exclusively commits the handshake result so that callback cannot send a late
-response.
+For an accepted TLS HTTP/1 connection, pass the session and any plaintext
+left over from the handshake to `Transport.Tls.ofServerSession`. Call
+`Server.handleHttp1` with `context := { scheme := "https" }`. TLS authentication
+and listener ownership remain with the accepting server. Each handler owns
+the accepted session until the application callback returns, then completes
+or aborts shutdown and retires the transport. Opening policy has a finite
+timeout, and HTTP/1 response writes have their own finite budget. A policy
+callback that ignores cancellation may continue computing after an opening
+timeout. Only the handler can commit the handshake result, so a late callback
+cannot send a response.
 
 ## Build and test
 
@@ -177,16 +180,22 @@ retention.
 
 ## Security defaults
 
-Secure client connections load the system trust store, verify the certificate
-chain and endpoint identity, send SNI for DNS names, and select the transport
-from the negotiated ALPN protocol. When transport negotiation selects HTTP/2
-but the peer's SETTINGS omit Extended CONNECT support, the default negotiation
-policy retires that connection and retries once with a fresh HTTP/1.1-only TLS
-connection; explicit HTTP/2-only mode does not downgrade. Plain `ws` remains
-available when transport security is deliberately not required. Endpoint
-parsing accepts ASCII URIs and already-IDNA-encoded DNS names; ambiguous numeric
-names, percent-encoded hosts, IPvFuture literals, IPv6 zone identifiers, and
-IRIs are rejected.
+Secure clients verify the certificate chain and match the endpoint against a
+DNS or IP subject alternative name. Only valid DNS names are sent in SNI.
+IPv4 and IPv6 literals must match an IP address in the certificate. Endpoint
+parsing accepts ASCII URIs and already-IDNA-encoded DNS names. It rejects
+ambiguous numeric names, percent-encoded hosts, IPvFuture literals, IPv6 zone
+identifiers, and IRIs.
+
+For `wss`, `.http2Only` requires `h2` during the TLS handshake, before the
+client sends a certificate or completes the handshake. If the server omits
+ALPN, `.http1Only` and `.negotiate` use HTTP/1.1. If the server selects `h2`
+but its SETTINGS omit Extended CONNECT support, `.negotiate` retries once on a
+fresh TLS connection offering only HTTP/1.1.
+
+The HTTP/1 TLS transport reports TCP EOF without `close_notify` as a
+truncation error. An authenticated TLS shutdown ends the byte stream.
+A clean WebSocket shutdown still requires the WebSocket Close handshake.
 
 Peer-controlled handshake, frame, message, fragment, and inflated-payload sizes
 are bounded before application delivery. HTTP field injection, invalid masking,

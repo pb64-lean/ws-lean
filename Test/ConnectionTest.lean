@@ -140,6 +140,33 @@ def timeoutTest : IO Unit := Async.block do
     | .error error => throw (IO.userError s!"timeout close send: {error.message}")
   expect (termination.kind == .timeout) "silent peer did not trigger close timeout"
 
+def stalledEofRetirementTest : IO Unit := Async.block do
+  let aborted ← IO.Promise.new
+  let calls ← IO.mkRef (#[] : Array String)
+  let transport : Transport.ByteStream := {
+    version := .http1
+    recvImpl := fun _ => pure (.ok none)
+    sendImpl := fun _ => pure (.ok ())
+    finishSendImpl := fun _ => pure (.ok ())
+    abortImpl := do
+      calls.modify (·.push "abort")
+      aborted.resolve ()
+    retireImpl := fun _ => do
+      calls.modify (·.push "retire")
+      discard <| Async.ofTask aborted.result?
+  }
+  let connection ← takeStart "EOF retirement" (← Connection.start .client transport {
+    retireTimeoutMs := 20
+  })
+  let waiting ← Async.toIO (Connection.wait connection)
+  unless ← awaitTaskFinished waiting 500 do
+    Connection.requestAbort connection
+    throw (IO.userError "stalled HTTP/1 EOF retirement blocked the connection owner")
+  expect ((← Async.ofAsyncTask waiting).kind == .endOfStream)
+    "stalled retirement changed the missing WebSocket Close result"
+  expect ((← calls.get) == #["retire", "abort"])
+    "HTTP/1 EOF must try retirement first and abort if it stalls"
+
 def compressionTest : IO Unit := Async.block do
   let transport ← link
   let parameters : PerMessageDeflate.Parameters := {}
@@ -546,6 +573,7 @@ def cooperativeBatchTest : IO Unit := Async.block do
 def main : IO Unit := do
   cleanPairTest
   timeoutTest
+  stalledEofRetirementTest
   compressionTest
   invalidOutboundTest
   closeStopsSameChunkTest
