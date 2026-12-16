@@ -1,5 +1,6 @@
 module
 
+import Ws.Internal.Async
 public import Std.Async.TCP
 public import Std.Sync.Channel
 public import Std.Sync.Mutex
@@ -13,6 +14,7 @@ namespace Ws.Transport.Plain
 open Std
 open Std.Async
 open Std.Net
+open Ws.Internal (waitTaskWithin)
 
 structure Config where
   readSize : UInt64 := 16384
@@ -247,14 +249,6 @@ private def submit (state : Std.Mutex SendState)
           match ← awaitReady completion.result? with
           | some result => pure result
           | none => pure (.error (Failure.closed "transport writer completion was dropped"))
-
-private def waitTaskWithin (task : AsyncTask α) (timeoutMs : Nat) : Async Bool := do
-  let mut finished ← IO.hasFinished task
-  for _ in [0:timeoutMs] do
-    if finished then break
-    Std.Async.sleep (Std.Time.Millisecond.Offset.ofNat 1)
-    finished ← IO.hasFinished task
-  pure finished
 
 private def retireFinishedTask (task : AsyncTask α) : Async Unit := do
   if ← IO.hasFinished task then

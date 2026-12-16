@@ -179,7 +179,103 @@ def http2RejectionOctetsTest : IO Unit := do
       expect (rejection.headers.getAllOctets "x-reason" == #[rawValue])
         "HTTP/2 rejection changed invalid UTF-8 field octets"
 
+def blockingOpeningTest (label : String) (blockRead := false) (suspendPolicy := false)
+    (suspendCleanup := false) : IO Unit := do
+  let transport ← memoryStream (some (requestWire "Sec-WebSocket-Version: 13\r\n"))
+  let entered ← IO.mkRef false
+  let settled : IO.Promise Unit ← IO.Promise.new
+  let retired : IO.Promise Unit ← IO.Promise.new
+  let reports ← IO.mkRef (#[] : Array (Server.ErrorKind × Nat))
+  let block : IO Unit := do
+    entered.set true
+    IO.sleep 200
+    settled.resolve ()
+  let stream := { transport.stream with
+    recvImpl := fun _ => do
+      if blockRead then block
+      transport.stream.recv?
+    retireImpl := fun _ => do
+      transport.stream.retire
+      -- Even an already completed task queues its Async continuation behind
+      -- the resumed policy on a single worker.
+      if suspendCleanup then discard <| Async.ofTask (Task.pure ())
+      retired.resolve () }
+  let policy : Server.Policy := fun _ => do
+    if suspendPolicy then Std.Async.sleep 1
+    unless blockRead do block
+    pure (.accept {})
+  let start ← IO.monoMsNow
+  let result ← Async.block <| Server.handleHttp1 stream policy (fun _ => pure ()) {
+    openingTimeoutMs := 20
+    onError := fun error => do
+      let delay := (← IO.monoMsNow) - start
+      reports.modify (·.push (error.kind, delay))
+  }
+  let elapsed := (← IO.monoMsNow) - start
+  expect (result matches .error { kind := .timeout, .. })
+    s!"{label} escaped the opening deadline"
+  let #[(.timeout, reported)] ← reports.get
+    | throw (IO.userError s!"{label} did not report its opening timeout exactly once")
+  if suspendCleanup then
+    IO.println s!"HTTP/1 opening deadline 20 ms, onError {reported} ms, handler {elapsed} ms"
+  let limit := if suspendCleanup then 30 else 100
+  expect ((← entered.get) && !(← IO.hasFinished settled.result?) &&
+      15 ≤ reported && reported ≤ elapsed && elapsed ≤ limit)
+    s!"{label} delayed timeout (onError {reported} ms, handler {elapsed} ms)"
+  expect ((← transport.aborts.get) == 1)
+    s!"{label} timeout did not abort before handler completion"
+  expect (← Async.block (awaitFinished settled.result? 500))
+    s!"late {label} did not settle"
+  expect ((← Async.block (awaitFinished retired.result? 500)) && (← transport.retirements.get) == 1)
+    s!"{label} did not retire the transport exactly once"
+  expect ((← reports.get).size == 1)
+    s!"{label} reported an additional error after retirement"
+  expect ((← transport.writes.get).isEmpty)
+    s!"{label} committed a response after the deadline"
+
+-- Only the stream owns this descriptor. Its shared lock is released on close,
+-- independently of whether the transport's retirement callback ran.
+private def lockedInput (stream : Transport.ByteStream) (path : System.FilePath) :
+    IO Transport.ByteStream := do
+  let input ← IO.FS.Handle.mk path .read
+  input.lock (exclusive := false)
+  return { stream with recvImpl := fun _ => do
+    let bytes ← input.read 4096
+    pure (.ok (if bytes.isEmpty then none else some bytes)) }
+
+def stalledPolicyLifetimeTest : IO Unit := IO.FS.withTempFile fun probe path => do
+  probe.write (requestWire "Sec-WebSocket-Version: 13\r\n" ++ "coalesced".toUTF8)
+  probe.flush
+  let transport ← memoryStream none
+  let release : IO.Promise Unit ← IO.Promise.new
+  let heldAtEntry ← IO.mkRef false
+  let policy : Server.Policy := fun _ => do
+    heldAtEntry.set (!(← probe.tryLock))
+    discard <| Async.ofTask release.result?
+    pure (.accept {})
+  try
+    let result ← Async.block <| Server.handleHttp1 (← lockedInput transport.stream path)
+      policy (fun _ => pure ()) { openingTimeoutMs := 25 }
+    expect ((← heldAtEntry.get) && (result matches .error { kind := .timeout, .. }))
+      "HTTP/1 policy did not time out with the input descriptor open"
+    -- Timeout hands retirement to a separate task. Keep policy suspended
+    -- until the descriptor is actually available for an exclusive lock.
+    for _ in [:100] do
+      if (← transport.retirements.get) == 1 && (← probe.tryLock) then return
+      IO.sleep 5
+    expect ((← transport.retirements.get) == 1) "timed-out stream did not retire exactly once"
+    throw (IO.userError "suspended HTTP/1 policy retained the retired stream descriptor")
+  finally
+    release.resolve ()
+
 def openingDeadlineTests : IO Unit := do
+  -- Each callback must leave the opening deadline enforceable even on one worker.
+  blockingOpeningTest "synchronous policy"
+  blockingOpeningTest "resumed policy" (suspendPolicy := true)
+  blockingOpeningTest "resumed policy with suspended cleanup" (suspendPolicy := true)
+    (suspendCleanup := true)
+  blockingOpeningTest "synchronous transport read" (blockRead := true)
+
   let slowloris ← stalledStream
   let startedAt ← IO.monoMsNow
   let result ← Async.block <| Server.handleHttp1 slowloris.stream
@@ -255,6 +351,65 @@ def openingDeadlineTests : IO Unit := do
   expect ((← observed.get) == #[.timeout])
     "late H2 policy resolution triggered another error callback"
 
+-- Cancel the exact handle exposed by Async.toIO while policy is suspended.
+def cancelPendingOpening (start : Server.Policy → Async α) : IO α := do
+  let entered : IO.Promise Unit ← IO.Promise.new
+  let release : IO.Promise Unit ← IO.Promise.new
+  let task ← Async.toIO <| start fun _ => do
+    entered.resolve ()
+    discard <| Async.ofTask release.result?
+    pure (.accept {})
+  expect (← Async.block (awaitFinished entered.result? 500)) "opening did not reach policy"
+  IO.cancel task
+  release.resolve ()
+  expect (← Async.block (awaitFinished task 500)) "cancelled opening did not settle"
+  AsyncTask.block task
+
+def cancelledOpeningTests : IO Unit := do
+  let transport ← memoryStream (some (requestWire "Sec-WebSocket-Version: 13\r\n"))
+  let called ← IO.mkRef false
+  let application : Server.Application := fun _ => called.set true
+  let reported ← IO.mkRef (#[] : Array Server.Error)
+  let config : Server.Config := { onError := fun error => reported.modify (·.push error) }
+  let result ← cancelPendingOpening fun policy =>
+    Server.handleHttp1 transport.stream policy application config
+  expect ((← transport.writes.get).isEmpty && !(← called.get))
+    "cancelled HTTP/1 opening sent a response or invoked the application"
+  let .error error := result | throw (IO.userError "cancelled HTTP/1 opening succeeded")
+  expect (error.kind == .runtime && error.message.contains "cancelled" && (← reported.get) == #[error])
+    "cancelled HTTP/1 opening did not report cancellation exactly once"
+  expect ((← transport.aborts.get) == 1 && (← transport.retirements.get) == 1)
+    "cancelled HTTP/1 opening did not abort and retire its stream exactly once"
+
+  reported.set #[]
+  let decision ← cancelPendingOpening fun policy => do
+    let handler ← takeHandler <| Server.extendedConnectHandler policy application config
+    handler (h2Request (Http2.Headers.singleton "sec-websocket-version" "13"))
+  expect (decision matches .reject _) "cancelled HTTP/2 opening was accepted"
+  let #[error] ← reported.get | throw (IO.userError "cancelled HTTP/2 opening did not report exactly once")
+  expect (error.kind == .runtime && error.message.contains "cancelled")
+    "cancelled HTTP/2 opening did not report cancellation"
+
+def shortRetirementDeadlineTest : IO Unit := do
+  let config : Server.Config := { retirementTimeoutMs := 1 }
+  for cancel in [false, true] do
+    let label := if cancel then "cancelled opening" else "rejection"
+    for i in [:160] do
+      let transport ← memoryStream (some (requestWire "Sec-WebSocket-Version: 13\r\n"))
+      let start := fun policy => Server.handleHttp1 transport.stream policy (fun _ => pure ()) config
+      if cancel then
+        let result ← cancelPendingOpening start
+        expect (result matches .error { kind := .runtime, .. }) "HTTP/1 opening was not cancelled"
+      else
+        let result ← Async.block <| start (fun _ => pure (.reject {}))
+        expect (result.isOk || (result matches .error { kind := .timeout, .. }))
+          "unexpected HTTP/1 rejection failure"
+        expect ((← rejectionText transport).startsWith "HTTP/1.1 403 ") "missing HTTP/1 rejection"
+      -- A late retirement can start after the handler stops waiting.
+      if (← transport.retirements.get) == 0 then IO.sleep 150
+      expect ((← transport.retirements.get) == 1)
+        s!"HTTP/1 {label} {i} did not retire exactly once with a 1 ms deadline"
+
 def invalidPolicyRejectionTest : IO Unit := do
   let transport ← memoryStream (some (requestWire "Sec-WebSocket-Version: 13\r\n"))
   let result ← Async.block <| Server.handleHttp1 transport.stream
@@ -268,6 +423,60 @@ def invalidPolicyRejectionTest : IO Unit := do
   let text ← rejectionText transport
   expect (text.startsWith "HTTP/1.1 500 ")
     "invalid policy rejection did not fall back to status 500"
+
+def upgradeRequiredTest : IO Unit := do
+  let transport ← memoryStream (some (requestWire "Sec-WebSocket-Version: 13\r\n"))
+  let result ← Async.block <| Server.handleHttp1 transport.stream
+    (fun _ => pure (.reject { status := 426 })) (fun _ => pure ())
+  expect result.isOk "426 rejection failed"
+  let lines := (← rejectionText transport).splitOn "\r\n"
+  expect (lines.contains "HTTP/1.1 426 Upgrade Required" &&
+    lines.contains "connection: close, Upgrade" && lines.contains "upgrade: websocket")
+    "426 omitted Upgrade or its Connection option"
+
+def acceptedShutdownFailureTest : IO Unit := do
+  let .ok close := Frame.encode .client (some 0x22334455) { opcode := .close }
+    | throw (IO.userError "could not encode Close")
+  for waitForShutdown in [false, true] do
+    let transport ← memoryStream (some (requestWire "Sec-WebSocket-Version: 13\r\n" ++ close))
+    let reported ← IO.mkRef (#[] : Array Server.ErrorKind)
+    let stream := { transport.stream with
+      finishSendImpl := fun _ => pure (.error (Transport.Failure.closed "finish failed")) }
+    let result ← Async.block <| Server.handleHttp1 stream
+      (fun _ => pure (.accept {})) (fun session => do
+        if waitForShutdown then discard <| Connection.wait session.connection)
+      { onError := fun error => reported.modify (·.push error.kind) }
+    let .error error := result | throw (IO.userError "failed WebSocket shutdown succeeded")
+    expect (error.kind == .transport && error.message.contains "finish failed")
+      "WebSocket shutdown lost the transport failure"
+    expect ((← reported.get) == #[.transport])
+      "WebSocket shutdown did not report the transport failure exactly once"
+
+def abortDuringRetirementTest : IO Unit := do
+  let .ok close := Frame.encode .client (some 0x22334455) { opcode := .close }
+    | throw (IO.userError "could not encode Close")
+  let transport ← memoryStream (some (requestWire "Sec-WebSocket-Version: 13\r\n" ++ close))
+  let retiring : IO.Promise Unit ← IO.Promise.new
+  let release : IO.Promise Unit ← IO.Promise.new
+  let stream := { transport.stream with retireImpl := fun _ => do
+    retiring.resolve ()
+    discard <| Async.ofTask release.result? }
+  let stopped ← IO.mkRef (none : Option Connection.Termination)
+  let reported ← IO.mkRef (#[] : Array Server.Error)
+  let result ← Async.block <| Server.handleHttp1 stream (fun _ => pure (.accept {}))
+    (fun session => do
+      expect (← awaitFinished retiring.result? 500) "server did not start graceful retirement"
+      Connection.requestAbort session.connection
+      release.resolve ()
+      stopped.set (some (← Connection.wait session.connection)))
+    { onError := fun error => reported.modify (·.push error) }
+  let some termination ← stopped.get | throw (IO.userError "application did not observe shutdown")
+  expect (termination.localClose?.isSome && termination.peerClose?.isSome)
+    "retirement started before completing the Close handshake"
+  expect (termination.kind == .aborted) "graceful retirement lost an explicit abort"
+  let .error error := result | throw (IO.userError "aborted retirement returned success")
+  expect (error.kind == .runtime && (← reported.get) == #[error])
+    "aborted retirement did not propagate exactly once to onError"
 
 def rejectionRetirementTests : IO Unit := do
   for stall in [true, false] do
@@ -374,7 +583,13 @@ def main : IO Unit := do
   http2VersionTests
   http2RejectionOctetsTest
   openingDeadlineTests
+  cancelledOpeningTests
+  shortRetirementDeadlineTest
+  stalledPolicyLifetimeTest
   invalidPolicyRejectionTest
+  upgradeRequiredTest
+  acceptedShutdownFailureTest
+  abortDuringRetirementTest
   rejectionRetirementTests
   parsedHeadTests
   exactWireLimitTest

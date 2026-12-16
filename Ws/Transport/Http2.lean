@@ -1,5 +1,6 @@
 module
 
+import Ws.Internal.Async
 public import Http2.CancellationToken
 public import Http2.ExtendedConnect
 public import Ws.Transport.ByteStream
@@ -10,22 +11,7 @@ namespace Ws.Transport.Http2
 
 open Std.Async
 
-private def asyncTaskSelector (task : AsyncTask α) : Selector α := {
-  tryFn := do
-    if ← IO.hasFinished task then some <$> Async.ofAsyncTask task else pure none
-  registerFn := fun waiter => do
-    discard <| IO.mapTask (t := task) (sync := true) fun result =>
-      waiter.race (pure ()) fun promise => promise.resolve result
-  unregisterFn := pure ()
-}
-
-private def waitTaskWithin (task : AsyncTask α) (timeoutMs : Nat) : Async Bool := do
-  let mut finished ← IO.hasFinished task
-  for _ in [0:timeoutMs] do
-    if finished then break
-    Std.Async.sleep (Std.Time.Millisecond.Offset.ofNat 1)
-    finished ← IO.hasFinished task
-  pure finished
+open Ws.Internal (asyncTaskSelector waitTaskWithin)
 
 private def cancelAndRetireTask (task : AsyncTask α) (timeoutMs : Nat) : Async Unit := do
   IO.cancel task

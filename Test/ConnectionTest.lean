@@ -1,4 +1,6 @@
-import Ws.Connection
+module
+
+import all Ws.Connection
 
 open Std.Async
 open Ws
@@ -139,6 +141,87 @@ def timeoutTest : IO Unit := Async.block do
     | .ok termination => pure termination
     | .error error => throw (IO.userError s!"timeout close send: {error.message}")
   expect (termination.kind == .timeout) "silent peer did not trigger close timeout"
+
+def shutdownFailureTest : IO Unit := Async.block do
+  for failFinish in [true, false] do
+    let transport ← link
+    let retireCount ← IO.mkRef 0
+    let stream := { transport.client with
+      finishSendImpl := fun _ =>
+        if failFinish then pure (.error (Transport.Failure.closed "finish failed"))
+        else pure (.ok ())
+      retireImpl := fun _ => do
+        retireCount.modify (· + 1)
+        unless failFinish do
+          Std.Async.sleep 1
+          throw (IO.userError "drain failed") }
+    let client ← takeStart "shutdown failure" (← Connection.start .client stream)
+    let closeWire := (Frame.encode .server none { opcode := .close }).toOption.get!
+    expect (← transport.server.send closeWire).isOk "failed to send peer Close"
+    let termination ← Connection.wait client
+    let reason := if failFinish then "finish failed" else "drain failed"
+    expect (termination.kind == .transportError && termination.detail?.any (·.contains reason))
+      s!"lost transport failure after WebSocket Close: {reason}"
+    expect ((← retireCount.get) == 1) "shutdown failure did not retire exactly once"
+    expect ((← Connection.receive client) matches .ok (some (.close _)))
+      "shutdown failure hid the buffered Close"
+    expect ((← Connection.receive client) matches .error { kind := .transport, .. })
+      "shutdown failure was reported as EOF"
+
+def blockingRetirementTimeoutTest (yieldFirst : Bool) : IO Unit := do
+  for receivedClose in [true, false] do
+    let transport ← link
+    let abortedAt ← IO.mkRef 0
+    let blocking ← IO.mkRef false
+    let retired ← IO.Promise.new
+    let stream := { transport.client with
+      abortImpl := do
+        abortedAt.set (← IO.monoMsNow)
+        transport.client.abort
+      retireImpl := fun _ => do
+        if yieldFirst then Std.Async.sleep 1
+        blocking.set true
+        IO.sleep 200
+        retired.resolve () }
+    let client ← takeStart "blocking retirement"
+      (← Connection.start .client stream { retireTimeoutMs := 10 })
+    -- Observe the public wait task from the test thread. After the yield the
+    -- callback can occupy the only worker, delaying any Async test continuation.
+    let waiting ← Async.toIO (Connection.wait client)
+    let start ← IO.monoMsNow
+    if receivedClose then
+      let wire := (Frame.encode .server none { opcode := .close }).toOption.get!
+      expect (← Async.block (transport.server.send wire)).isOk "failed to send peer Close"
+    else
+      expect (← Async.block transport.server.finishSend).isOk "failed to send EOF"
+    let termination ← AsyncTask.block waiting
+    let elapsed := (← IO.monoMsNow) - start
+    let abortMs := (← abortedAt.get) - start
+    let expected := if receivedClose then Connection.TerminationKind.timeout else .endOfStream
+    expect (termination.kind == expected && (← client.runtime.terminal.isResolved))
+      "blocking retirement did not publish the expected termination"
+    let mode := if yieldFirst then "resumed" else "synchronous"
+    let trigger := if receivedClose then "Close" else "EOF"
+    let stats := s!"10ms {mode} retirement after {trigger}, abort {abortMs}ms, wait {elapsed}ms"
+    expect (abortMs >= 8 && abortMs ≤ elapsed && elapsed < 50 &&
+      (← blocking.get) && !(← retired.isResolved)) stats
+    if yieldFirst then IO.println stats
+    discard <| IO.wait retired.result?
+
+def finalEventBeforeEofTest : IO Unit := Async.block do
+  let transport ← link
+  let client ← takeStart "final event" (← Connection.start .client transport.client)
+  let incoming := client.runtime.incoming
+  -- Pause between the two probes in receive. The reader enqueues its last
+  -- event and the owner closes the channel before the second probe runs.
+  expect (← incoming.tryRecv).isNone "expected an initially empty event queue"
+  let closeWire := (Frame.encode .server none { opcode := .close }).toOption.get!
+  expect (← transport.server.send closeWire).isOk "failed to send final Close"
+  expect ((← Connection.wait client).kind == .clean) "final Close did not finish cleanly"
+  expect ((← Connection.afterEmptyProbe incoming) matches some (some (.close _)))
+    "EOF hid the final Close enqueued after an empty probe"
+  expect ((← Connection.receive client) matches .ok none)
+    "the final Close must be delivered exactly once before EOF"
 
 def stalledEofRetirementTest : IO Unit := Async.block do
   let aborted ← IO.Promise.new
@@ -324,6 +407,111 @@ def incomingBackpressureTest : IO Unit := Async.block do
   expect (frames.size == 1 && frames[0]!.opcode == .close &&
       frames[0]!.payload == ByteArray.mk #[0x03, 0xf0])
     "incoming capacity exhaustion did not send Close 1008"
+
+def osThreads : IO Nat := do
+  let proc : System.FilePath := "/proc/self/task"
+  if ← proc.pathExists then return (← proc.readDir).size
+  return 0
+
+def warmedThreadCount : IO Nat := do
+  -- Let Lean initialize lazy workers before measuring. These ordinary IO
+  -- tasks do not wait on other tasks or trigger compensating worker creation.
+  let untilMs := (← IO.monoMsNow) + 50
+  let warmup ← (Array.range 36).mapM fun _ => IO.asTask do
+    IO.sleep (untilMs - (← IO.monoMsNow)).toUInt32
+  for task in warmup do discard <| IO.wait task
+  osThreads
+
+def idleReceiveTest : IO Unit := do
+  let peers ← (Array.range 36).mapM fun _ => do
+    let transport ← link
+    let client ← takeStart "idle receive" (← Connection.start .client transport.client)
+    pure (client, transport.server)
+  let before ← warmedThreadCount
+  let pending ← peers.mapM fun (client, _) => Async.toIO (Connection.receive client)
+  IO.sleep 50
+  -- Check the same parked promises across multiple cancellation scans. A
+  -- polling receive would replace them, or keep execution on a running task.
+  let signals ← peers.mapM fun (client, _) => do
+    let waiters ← client.runtime.state.atomically do pure (← get).receiveWaiters
+    let [(_, ready)] := waiters.toList | throw (IO.userError "receive did not park")
+    pure ready.result?
+  IO.sleep 80
+  for signal in signals, task in pending do
+    expect (!(← IO.hasFinished signal) && (← IO.getTaskState task) == .waiting)
+      "idle receive woke without an event"
+  if before != 0 then
+    let after ← osThreads
+    expect (after ≤ before) s!"36 idle receives grew OS threads from {before} to {after}"
+
+  let message := (Frame.encode .server none { opcode := .text, payload := "ok".toUTF8 }).toOption.get!
+  let close := (Frame.encode .server none { opcode := .close }).toOption.get!
+  for index in [:peers.size], (client, peer) in peers, task in pending do
+    match index with
+    | 0 => takeSendFrame peer message
+    | 1 => takeSendFrame peer close
+    | 2 => Connection.requestAbort client
+    | _ =>
+      IO.cancel task
+      -- Send immediately, before the next cancellation scan.
+      takeSendFrame peer message
+  for index in [:peers.size], (client, _) in peers, task in pending do
+    expect (← Async.block (awaitTaskFinished task 250)) s!"receive {index} missed its wakeup"
+    let result ← AsyncTask.block task
+    match index with
+    | 0 => expect (result matches .ok (some (.message _))) "missed message"
+    | 1 => expect (result matches .ok (some (.close _))) "missed Close"
+    | _ =>
+      expect (result matches .error { kind := .cancelled, .. }) "missed cancellation"
+      if index > 2 then
+        expect ((← Async.block (Connection.receive client)) matches .ok (some (.message _)))
+          "cancelled receive consumed a racing message"
+    if index != 1 then Connection.requestAbort client
+    discard <| Async.block (Connection.wait client)
+  expect (← Connection.pendingCancellations.atomically do pure (← get).active.isEmpty)
+    "completed receives remained registered"
+where
+  takeSendFrame (peer : Transport.ByteStream) (bytes : ByteArray) : IO Unit := do
+    expect (← Async.block (peer.send bytes)).isOk "failed to signal waiting receiver"
+
+def suspendedSendTest : IO Unit := do
+  let transport ← link
+  let release ← IO.Promise.new
+  let suspended := { transport.client with
+    sendImpl := fun bytes => do
+      transport.clientWire.modify (·.push bytes)
+      discard <| Async.ofTask release.result?
+      pure (.ok ()) }
+  let client ← takeStart "suspended send" (← Connection.start .client suspended)
+  let before ← warmedThreadCount
+  let pending ← (Array.range 36).mapM fun i =>
+    Async.toIO (Connection.sendBinary client (ByteArray.mk #[i.toUInt8]))
+  try
+    IO.sleep 50
+    let parked ← client.runtime.state.atomically do pure (← get).sendWaiters
+    -- One request is with the writer and one is queued. The rest should keep
+    -- their original admission promises across cancellation scans.
+    expect (parked.size == 34 && (← transport.clientWire.get).size == 1)
+      "suspended writer did not hold back the remaining sends"
+    IO.sleep 80
+    if before != 0 then
+      let after ← osThreads
+      IO.println s!"36 pending sends, OS threads {before} → {after}"
+      expect (after ≤ before) s!"36 pending sends grew OS threads from {before} to {after}"
+    for (_, ready) in parked do
+      expect (!(← ready.isResolved)) "send admission woke without available space"
+    for task in pending do
+      expect ((← IO.getTaskState task) == .waiting) "suspended send did not park"
+  finally
+    release.resolve ()
+  for task in pending do
+    expect (← Async.block (awaitTaskFinished task 250)) "send missed its wakeup"
+    takeSend "resumed send" (← AsyncTask.block task)
+  expect ((← transport.clientWire.get).size == 36) "resuming sends lost or duplicated writes"
+  expect (← Connection.pendingCancellations.atomically do pure (← get).active.isEmpty)
+    "completed sends remained registered"
+  Connection.requestAbort client
+  discard <| Async.block (Connection.wait client)
 
 def cancelledReceiveDoesNotConsumeTest : IO Unit := Async.block do
   let transport ← link
@@ -570,9 +758,13 @@ def cooperativeBatchTest : IO Unit := Async.block do
   discard <| Connection.close client
   discard <| Connection.wait server
 
-def main : IO Unit := do
+public def main : IO Unit := do
   cleanPairTest
   timeoutTest
+  shutdownFailureTest
+  blockingRetirementTimeoutTest (yieldFirst := false)
+  blockingRetirementTimeoutTest (yieldFirst := true)
+  finalEventBeforeEofTest
   stalledEofRetirementTest
   compressionTest
   invalidOutboundTest
@@ -580,6 +772,8 @@ def main : IO Unit := do
   validPrefixBeforeProtocolFailureTest
   incrementalUtf8FailureTest
   incomingBackpressureTest
+  idleReceiveTest
+  suspendedSendTest
   cancelledReceiveDoesNotConsumeTest
   fragmentedCloseRaceTest
   pongAfterLocalCloseTest

@@ -1,4 +1,6 @@
-import Ws.Client
+module
+
+import all Ws.Client
 
 open Std.Async
 open Ws
@@ -70,7 +72,123 @@ def invalidConfigTests : IO Unit := do
       Connection.requestAbort connected.connection
       throw (IO.userError "zero incoming capacity connected")
 
-def main : IO Unit := do
+private def upgradePeer (inbound : Std.CloseableChannel ByteArray)
+    (retired : IO.Ref Bool) : IO Transport.ByteStream := do
+  let upgraded ← IO.mkRef false
+  pure {
+    version := .http1
+    recvImpl := fun _ => do pure (.ok (← await (← inbound.recv)))
+    sendImpl := fun bytes => do
+      if ← upgraded.get then return .ok ()
+      let .ok (.done head _) := Handshake.Http1.Parser.request.feed bytes
+        | throw (IO.userError "missing HTTP/1 Upgrade request")
+      let .ok request := Handshake.Http1.validateClientRequest head
+        | throw (IO.userError "invalid HTTP/1 Upgrade request")
+      let .ok response := Handshake.Http1.buildServerResponse request {}
+        | throw (IO.userError "cannot build 101 response")
+      upgraded.set true
+      discard <| await (← inbound.send (response ++ ByteArray.mk #[0x81, 1, 65]))
+      pure (.ok ())
+    finishSendImpl := fun _ => pure (.ok ())
+    abortImpl := discard <| inbound.close.toBaseIO
+    retireImpl := fun _ => retired.set true
+  }
+
+private def unwrappedUpgradeTest : IO Unit := Async.block do
+  let endpoint ← testEndpoint
+  let inbound ← Std.CloseableChannel.new
+  let retired ← IO.mkRef false
+  let stream ← upgradePeer inbound retired
+  let opening : Client.Opening := {
+    deadlineMs := (← IO.monoMsNow) + 2000
+    cancellation := ← Std.CancellationToken.new
+    upgrading := ← IO.mkRef none
+  }
+  let .ok connected ← Client.openHttp1 stream { endpoint } opening
+    | throw (IO.userError "in-memory HTTP/1 Upgrade failed")
+  try
+    expect (← opening.upgrading.get).isNone "opening retained the upgraded transport"
+    -- Poison the opening token while the established reader is idle. Neither
+    -- its next receive nor a write may consult that token after the 101.
+    discard <| Http2.CancellationToken.cancel opening.cancellation
+    expect (← Connection.sendText connected.connection "still open").isOk
+      "runtime send used the opening cancellation wrapper"
+    discard <| await (← inbound.send (ByteArray.mk #[0x81, 1, 66]))
+    for text in ["A", "B"] do
+      let .ok (some (.message message)) ← Connection.receive connected.connection
+        | throw (IO.userError "runtime receive used the opening cancellation wrapper")
+      expect (message.data == text.toUTF8) "post-101 bytes were lost or reordered"
+  finally
+    Connection.requestAbort connected.connection
+    discard <| Connection.wait connected.connection
+  expect (← retired.get) "upgraded stream was not retired"
+
+private def cancelledOpeningTest : IO Unit := Async.block do
+  let endpoint ← testEndpoint
+  let caller ← Std.CancellationToken.new
+  let retired ← IO.mkRef false
+  let stream ← upgradePeer (← Std.CloseableChannel.new) retired
+  let result ← Client.withOpeningTimeout 2000 (some caller) fun opening => do
+    let result ← Client.openHttp1 stream { endpoint } opening
+    -- Cancel after the runtime starts but before committing its result.
+    if result.isOk then caller.cancel
+    pure result
+  expect (result matches .cancelled) "cancelled client opening committed a ready result"
+  expect (← retired.get) "cancelled opening leaked the losing connection"
+
+private def interruptedUpgradeTest : IO Unit := Async.block do
+  let endpoint ← testEndpoint
+  let caller ← Std.CancellationToken.new
+  let stopped ← IO.Promise.new
+  let retired ← IO.mkRef false
+  let stream : Transport.ByteStream := {
+    version := .http1
+    recvImpl := fun _ => do
+      caller.cancel
+      discard <| Async.ofTask stopped.result?
+      pure (.error (Transport.Failure.cancelled "opening stopped"))
+    sendImpl := fun _ => pure (.ok ())
+    finishSendImpl := fun _ => pure (.ok ())
+    abortImpl := stopped.resolve ()
+    retireImpl := fun _ => retired.set true
+  }
+  let result ← Client.withOpeningTimeout 2000 (some caller) (Client.openHttp1 stream { endpoint } ·)
+  expect (result matches .cancelled) "cancellation failed to interrupt Upgrade"
+  expect ((← stopped.isResolved) && (← retired.get)) "blocked Upgrade escaped retirement"
+
+private def expiredOpeningTest : IO Unit := Async.block do
+  let result ← Client.withOpeningTimeout 10 none fun _ => do
+    IO.sleep 50
+    pure (.error { kind := .handshake, message := "late result" })
+  expect (result matches .expired) "opening committed a result past its absolute deadline"
+
+private def queuedAttemptTest : IO Unit := do
+  let release : IO.Promise Unit ← IO.Promise.new
+  let active ← Std.CancellationToken.new
+  let cancelled ← Std.CancellationToken.new
+  let first ← Async.toIO <| Client.withAttempt "shared" active do
+    discard <| Async.ofTask release.result?
+  let second ← Async.toIO <| Client.withAttempt "shared" cancelled (pure ())
+  let third ← Async.toIO <| Client.withAttempt "shared" active (pure ())
+  try
+    cancelled.cancel
+    expect (← Async.block (Ws.Internal.waitTaskWithin second 250))
+      "cancellation did not wake a queued attempt"
+    expect (!(← IO.wait second).isOk && !(← IO.hasFinished third))
+      "a queued attempt bypassed the active lease"
+  finally
+    release.resolve ()
+  AsyncTask.block first
+  expect (← Async.block (Ws.Internal.waitTaskWithin third 250))
+    "releasing the attempt lease did not wake the next caller"
+  AsyncTask.block third
+
+public def main : IO Unit := do
   cancellationPreflightTests
   invalidConfigTests
-  IO.println "client preflight tests passed"
+  unwrappedUpgradeTest
+  cancelledOpeningTest
+  interruptedUpgradeTest
+  expiredOpeningTest
+  queuedAttemptTest
+  IO.println "client opening tests passed"

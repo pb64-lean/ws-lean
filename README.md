@@ -68,10 +68,14 @@ def main : IO Unit := do
 The default `.negotiate` version policy uses HTTP/1.1 or HTTP/2 according to
 TLS ALPN and RFC 8441 capability. `.http1Only` and `.http2Only` are strict
 alternatives. `connectAsyncWithCancellation` composes caller cancellation with
-the finite opening timeout. Send cancellation applies before bounded queue
-admission; once admitted, a write is connection-owned and the caller observes
-its eventual result. Receive cancellation does not leave a hidden consumer
-that could take a later event.
+the finite opening timeout. A cancellation token can stop a send before
+queue admission. Once admitted, the connection owns the write. Cancelling
+the caller with `IO.cancel` stops observation without retracting that write.
+Pending sends and receives wait for notifications without occupying a worker.
+Cancellation tokens wake waiters directly. Lean 4.35 only sets a flag for
+`IO.cancel`, so one shared timer checks those flags every 32 ms while calls
+are pending. Senders also check before admission and receivers before taking
+an event.
 
 Retained async tasks can use `Connection.receiveCooperatively` with a
 cancellation token. `tryReceiveCooperatively` polls the same result without
@@ -142,10 +146,14 @@ left over from the handshake to `Transport.Tls.ofServerSession`. Call
 and listener ownership remain with the accepting server. Each handler owns
 the accepted session until the application callback returns, then completes
 or aborts shutdown and retires the transport. Opening policy has a finite
-timeout, and HTTP/1 response writes have their own finite budget. A policy
-callback that ignores cancellation may continue computing after an opening
-timeout. Only the handler can commit the handshake result, so a late callback
-cannot send a response.
+timeout, and HTTP/1 response writes have their own finite budget. If you
+cancel the handler task returned by `Async.toIO` during policy evaluation,
+the handler checks that request when the policy finishes or the deadline
+expires. It then retires the HTTP/1 stream or rejects the HTTP/2 opening.
+On an HTTP/1 timeout the handler aborts the stream and reports the error
+immediately. A dedicated task oversees cleanup under `retirementTimeoutMs`,
+so retirement can finish after the handler returns. A policy callback may
+continue computing after timeout, but only the handler can send a response.
 
 ## Build and test
 
@@ -156,9 +164,11 @@ bazel build --lockfile_mode=error //... //Conformance:echo_server //Conformance:
 bazel test //... --lockfile_mode=error
 ```
 
-`MODULE.bazel` pins the public dependency archives and selects the Lean
-4.35.0 toolchain from `rules_lean`. With Elan and a C/C++ toolchain
-installed, Lake builds the Lean library and both native UTF-8 tests.
+`MODULE.bazel` selects Lean 4.35.0 from `rules_lean`. Bazel and Lake pin
+[`http2-lean` at `c8d79e6`](https://github.com/pb64-lean/http2-lean/tree/c8d79e622a55e3fdcb30cdd6bff5a264872befb5)
+and [`tls13-lean` at `a7077f0`](https://github.com/pb64-lean/tls13-lean/tree/a7077f0071de8abedc724d968f60d0c770a4b227).
+With Elan and a C/C++ toolchain installed, Lake builds the Lean library and
+both native UTF-8 tests.
 
 ```sh
 lake build
@@ -193,9 +203,17 @@ ALPN, `.http1Only` and `.negotiate` use HTTP/1.1. If the server selects `h2`
 but its SETTINGS omit Extended CONNECT support, `.negotiate` retries once on a
 fresh TLS connection offering only HTTP/1.1.
 
+The client draws every frame mask and HTTP/1 handshake nonce from the
+operating system through `HaclStar.Random.bytes`. If the operating system
+cannot supply the requested bytes, the client retires the stream.
+
+Before sending an HTTP/1 Upgrade request, the TLS client finishes any partial
+record under the opening deadline and rejects unsolicited application data
+or peer closure. HTTP/2 peers may send SETTINGS immediately after Finished.
+
 The HTTP/1 TLS transport reports TCP EOF without `close_notify` as a
-truncation error. An authenticated TLS shutdown ends the byte stream.
-A clean WebSocket shutdown still requires the WebSocket Close handshake.
+truncation error. A clean WebSocket shutdown requires a WebSocket Close
+handshake and successful transport shutdown, including the TLS writer drain.
 
 Peer-controlled handshake, frame, message, fragment, and inflated-payload sizes
 are bounded before application delivery. HTTP field injection, invalid masking,

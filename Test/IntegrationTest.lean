@@ -1,4 +1,7 @@
+module
+
 import Std.Async.TCP
+import all Http2.Tls.Session
 import Ws.Client
 import Ws.Server
 import Ws.Transport.Plain
@@ -96,7 +99,7 @@ def decodeFixture (label value : String) : IO ByteArray :=
   | .error error => throw (IO.userError s!"invalid {label}: {error.message}")
 
 def tlsServerConfig (protocols : List String) (pem := testCertificatePem) : IO Tls.Server.Config := do
-  let entropy ← IO.getRandomBytes 64
+  let entropy ← HaclStar.Random.bytes 64
   pure {
     serverRandom := entropy.extract 0 32
     x25519Private := entropy.extract 32 64
@@ -191,6 +194,48 @@ def http1Integration : IO Unit := do
     | .error error => throw (IO.userError s!"HTTP/1 server failed: {error.message}")
   exerciseClient (← endpointAt (portOf address)) .http1Only .http1 protocol
   Async.block (Async.ofAsyncTask serverTask)
+
+/-- The real Plain writer needs a worker to settle after abort. Reporting
+expiry must remain independent of that worker, even with a buffered request. -/
+def plainOpeningDeadlineTest : IO Unit := do
+  let listener ← TCP.Socket.Server.mk
+  listener.bind (loopback 0)
+  listener.listen 1
+  let address ← listener.getSockName
+  let peer ← TCP.Socket.Client.mk
+  Async.block (peer.connect address)
+  let stream ← Transport.Plain.ofSocket (← Async.block listener.accept)
+  let .ok offer := Handshake.Http1.ClientOffer.create (← endpointAt (portOf address))
+      "the sample nonce".toUTF8 | throw (IO.userError "invalid Upgrade fixture")
+  let .ok wire := Handshake.Http1.buildClientRequest offer
+    | throw (IO.userError "could not encode Upgrade request")
+  let stream ← Transport.Http1.withInitialInbound stream wire
+  let blocking ← IO.mkRef false
+  let policy : Server.Policy := fun _ => do
+    Std.Async.sleep 1
+    blocking.set true
+    IO.sleep 200
+    blocking.set false
+    pure (.accept {})
+  let reports ← IO.mkRef (#[] : Array (Server.ErrorKind × Nat))
+  let start ← IO.monoMsNow
+  let task ← Async.toIO (Server.handleHttp1 stream policy echoApplication {
+    openingTimeoutMs := 20
+    onError := fun error => do
+      let elapsed := (← IO.monoMsNow) - start
+      reports.modify (·.push (error.kind, elapsed))
+  })
+  let result ← AsyncTask.block task
+  let elapsed := (← IO.monoMsNow) - start
+  let #[(.timeout, reported)] ← reports.get
+    | throw (IO.userError "expected exactly one HTTP/1 opening timeout")
+  IO.println s!"Plain HTTP/1 deadline 20 ms, onError {reported} ms, handler {elapsed} ms"
+  expect ((result matches .error { kind := .timeout, .. }) && (← blocking.get) &&
+    15 ≤ reported && reported ≤ elapsed && elapsed ≤ 30) "late Plain opening timeout"
+  -- Retirement still owns shutdown. The peer should see EOF without a 101.
+  let eof ← Async.toIO (peer.recv? 1)
+  expect (← Async.block (Ws.Internal.waitTaskWithin eof 1000)) "Plain shutdown stalled"
+  expect (← AsyncTask.block eof).isNone "expired opening wrote a response"
 
 def http2Integration : IO Unit := do
   let protocol ← selectedProtocol
@@ -354,6 +399,88 @@ def tlsRejectionTest (identity : Tls.Identity) (host pem : String) (alpn : Optio
     s!"unexpected TLS rejection for {host}: {error.message}"
   Async.block (Async.ofAsyncTask accepted)
 
+inductive AfterFinished where
+  | response
+  | splitResponse
+  | splitTicket
+  | close
+  deriving BEq
+
+/-- Coalesce a record with the server Finished. For split records, wait for
+the client's Finished before sending anything past the first two bytes. -/
+def inspectFirstRequest (socket : TCP.Socket.Client) (config : Tls.Server.Config)
+    (scenario : AfterFinished) : Async Unit := do
+  let mut state := Tls.Server.start config
+  let mut suffix := ByteArray.empty
+  while state.phase != .waitingClientFinished do
+    let some chunk ← socket.recv? 16384 | throw (IO.userError "missing ClientHello")
+    let output ← IO.ofExcept (Tls.Server.feed state chunk)
+    state := output.state
+    let mut flight := output.wireBytes
+    if state.phase == .waitingClientFinished then
+      let some keys := state.writeKeys? | throw (IO.userError "missing server traffic keys")
+      let (kind, payload) ← match scenario with
+        | .response | .splitResponse => pure (Tls.Record.ContentType.applicationData, "HTTP/1.1 ".toUTF8)
+        | .close => pure (.alert, ⟨#[1, 0]⟩)
+        | .splitTicket =>
+          let ticket ← requireFixture (Tls.Handshake.encodeNewSessionTicket 60 0 .empty "ticket".toUTF8)
+          pure (.handshake, ticket.encoded)
+      let (keys, record) ← IO.ofExcept (Tls.Record.«seal» keys kind payload)
+      state := { state with writeKeys? := some keys }
+      let split := if scenario == .splitResponse || scenario == .splitTicket then 2 else record.size
+      flight := flight ++ record.extract 0 split
+      suffix := record.extract split record.size
+    unless flight.isEmpty do socket.send flight
+  -- Feed one record at a time so a coalesced fatal alert cannot hide a GET.
+  let mut buffered := ByteArray.empty
+  repeat
+    let some chunk ← socket.recv? 16384 | throw (IO.userError "missing HTTP/1 handoff outcome")
+    let (rest, records) ← IO.ofExcept (Tls.Record.decodeBuffered (buffered ++ chunk) #[])
+    buffered := rest
+    for record in records do
+      match Tls.Server.feed state (Tls.Record.encodeRawRecords #[record]) with
+      | .error (.peerAlert 2 10) =>
+          expect (scenario == .response || scenario == .splitResponse) "unexpected fatal alert"
+          return
+      | .error error => throw (IO.userError (toString error))
+      | .ok output =>
+        state := output.state
+        if state.phase == .connected && !suffix.isEmpty then
+          socket.send suffix
+          suffix := .empty
+        unless output.plaintext.isEmpty do
+          expect (scenario == .splitTicket && output.plaintext.extract 0 4 == "GET ".toUTF8)
+            "client sent GET despite unsolicited TLS data or closure"
+          let response := "HTTP/1.1 403 Forbidden\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"
+          let reply ← IO.ofExcept (Tls.Server.sealApplication state response.toUTF8)
+          socket.send reply.wireBytes
+          return
+        if state.peerClosed then
+          expect (scenario == .close) "expected a fatal unexpected_message alert"
+          return
+
+def http1TlsHandoffTest : IO Unit := do
+  for scenario in [AfterFinished.response, .splitResponse, .splitTicket, .close] do
+    let listener ← tlsListener
+    let config ← tlsServerConfig ["http/1.1"]
+    let server ← Async.toIO do
+      let socket ← listener.accept
+      try inspectFirstRequest socket config scenario
+      finally try socket.shutdown catch _ => pure ()
+    let result ← Client.connect {
+      endpoint := ← secureEndpointAt (portOf (← listener.getSockName)) "127.0.0.1"
+      versionPolicy := .http1Only
+      security := { trust := .pem testCertificatePem }
+    }
+    Async.block (Async.ofAsyncTask server)
+    let .error error := result | throw (IO.userError "unexpected HTTP/1 connection")
+    let (kind, expected) := match scenario with
+      | .splitTicket => (Client.ErrorKind.handshake, "403")
+      | .close => (.tls, "peer closed before HTTP/1 request")
+      | .response | .splitResponse => (.tls, "unsolicited TLS application data")
+    expect (error.kind == kind && error.message.contains expected)
+      s!"expected {expected}, got {error.message}"
+
 def recvTls (stream : Transport.ByteStream) : IO (Except Transport.Failure (Option ByteArray)) := do
   let task ← Async.toIO stream.recv?
   for _ in [:200] do
@@ -378,6 +505,113 @@ def tlsPair : IO (Transport.ByteStream × Transport.ByteStream) := do
   let server ← Transport.Tls.ofServerSession session leftover
   pure (client, server)
 
+/- Hold the production record writer at its socket submission point. The
+handshake, ACKs, encryption, and retirement all use the real TLS session. -/
+def withSocketWriter (session : Http2.Tls.ServerSession)
+    (write : ByteArray → Async Unit) : IO Http2.Tls.ServerSession := do
+  Async.block session.drainWriter
+  let outbound ← Std.CloseableChannel.new
+  let writer ← Http2.Tls.startWriterWith write outbound {}
+  pure { session with outbound, writer }
+
+/-- Keep one WebSocket write in flight until the connection owner starts
+retirement. The peer must receive that exact frame followed by bad_record_mac. -/
+def connectionFatalTlsTest : IO Unit := do
+  let (bootstrap, session, leftover) ← tlsSessions
+  let client := bootstrap.session
+  let entered ← IO.Promise.new
+  let retiring ← IO.Promise.new
+  let server ← withSocketWriter session fun bytes => do
+    entered.resolve ()
+    discard <| Async.ofTask retiring.result?
+    session.socket.send bytes
+  let stream ← Transport.Tls.ofServerSession server leftover
+  let .ok connection ← Connection.start .server { stream with
+      retireImpl := fun _ => do
+        retiring.resolve ()
+        stream.retire }
+    | throw (IO.userError "failed to start TLS server connection")
+  try
+    let pending ← Async.toIO (Connection.sendText connection "hi")
+    discard <| IO.wait entered.result?
+    expect ((← server.writerStats).items == 1) "WebSocket write was not in flight"
+    let record ← IO.ofExcept (Tls.Client.sealApplication (← client.state.atomically get) "x".toUTF8)
+    let wire := record.wireBytes
+    Async.block (client.socket.send (wire.set! 5 (wire[5]! ^^^ 1)))
+    let termination ← Async.block (Connection.wait connection)
+    expect (termination.kind == .transportError) "fatal TLS error lost during teardown"
+    expect (!(← Async.block (Async.ofAsyncTask pending)).isOk) "aborted send reported success"
+    let deadline := some ((← IO.monoMsNow) + 2000)
+    -- Limit the first read to the frame and its 22 bytes of TLS overhead
+    -- so the fatal record cannot obscure plaintext coalesced before it.
+    let frame ← Async.block (client.recvApp 26 (deadlineMs := deadline))
+    expect (frame == some ⟨#[0x81, 2, 104, 105]⟩) "teardown dropped the in-flight frame"
+    let alert ← try
+        discard <| Async.block (client.recvApp (deadlineMs := deadline))
+        pure "no fatal alert"
+      catch error => pure (toString error)
+    expect (alert.contains (toString (Tls.Client.Error.peerAlert 2 20)))
+      s!"peer did not receive bad_record_mac: {alert}"
+  finally
+    retiring.resolve ()
+    Connection.requestAbort connection
+    discard <| Async.block (Connection.wait connection)
+    Async.block bootstrap.close
+
+/-- A fatal alert received during Upgrade must not elicit a second alert
+or a close_notify from the server's retirement path. -/
+def peerFatalTlsTest : IO Unit := do
+  let (bootstrap, session, leftover) ← tlsSessions
+  let server ← Transport.Tls.ofServerSession session leftover
+  let client := bootstrap.session
+  try
+    let task ← Async.toIO (Server.handleHttp1 server (fun _ => pure (.accept {}))
+      echoApplication (context := { scheme := "https" }))
+    let fatal ← IO.ofExcept (Tls.Client.sealFatalAlert (← client.state.atomically get) 80)
+    Async.block (client.socket.send fatal.wireBytes)
+    let .error error ← Async.block (Async.ofAsyncTask task)
+      | throw (IO.userError "server accepted an opening after a peer fatal alert")
+    expect (error.kind == .transport && error.message.contains (toString (Tls.Server.Error.peerAlert 2 80)))
+      s!"server lost peer fatal alert: {error.message}"
+    expect (← Async.block (client.socket.recv? 16384)).isNone "server replied to a peer fatal alert"
+  finally
+    client.abort
+    Async.block bootstrap.close
+
+/-- Fail close_notify only after finishSend has returned success. The 403
+itself reaches the client, but the server must report the failed drain. -/
+def tlsRejectionDrainTest : IO Unit := do
+  let (bootstrap, session, leftover) ← tlsSessions
+  let retiring ← IO.Promise.new
+  let reported ← IO.mkRef (none : Option Server.Error)
+  let server ← withSocketWriter session fun bytes => do
+    if (← session.state.atomically get).localClosed then
+      discard <| Async.ofTask retiring.result?
+      throw (IO.userError "failed writing close_notify")
+    session.socket.send bytes
+  let stream ← Transport.Tls.ofServerSession server leftover
+  let client ← Transport.Tls.ofClientSession bootstrap.session
+  try
+    let task ← Async.toIO (Server.handleHttp1 { stream with
+        retireImpl := fun _ => do
+          retiring.resolve ()
+          stream.retire }
+      (fun _ => pure (.reject {})) echoApplication
+      { onError := fun error => reported.set (some error) } { scheme := "https" })
+    let .ok offer := Handshake.Http1.ClientOffer.create (← secureEndpointAt 443)
+        "the sample nonce".toUTF8 | throw (IO.userError "invalid Upgrade fixture")
+    let .error rejection ← Async.block (Transport.Http1.clientUpgrade client offer)
+      | throw (IO.userError "expected rejection")
+    expect (rejection.rejectionStatus? == some 403) "lost the HTTP rejection"
+    let .error error ← Async.block (Async.ofAsyncTask task)
+      | throw (IO.userError "server reported success after TLS writer failure")
+    expect (error.kind == .transport && error.message.contains "failed writing close_notify" &&
+      (← reported.get) == some error) s!"server did not report the writer failure: {error.message}"
+  finally
+    retiring.resolve ()
+    client.abort
+    Async.block client.retire
+
 def pendingTlsTest : IO Unit := do
   let (bootstrap, session, _) ← tlsSessions
   let client ← Transport.Tls.ofClientSession bootstrap.session "pending client data".toUTF8
@@ -393,7 +627,7 @@ def pendingTlsTest : IO Unit := do
     Async.block client.retire
 
 def tlsWriterFailureTest : IO Unit := do
-  -- The writer cannot admit even one alert. Failed admission terminates the
+  -- The writer cannot queue even one alert. Failed admission terminates the
   -- local TLS state and sets peerClosed without a single read from the peer.
   let (bootstrap, session, leftover) ← tlsSessions { maxBytes := 1 }
   let server ← Transport.Tls.ofServerSession session leftover
@@ -409,8 +643,12 @@ def tlsWriterFailureTest : IO Unit := do
     expect ((← recvTls server) matches .error { kind := .cancelled, .. })
       "writer failure masked local cancellation"
   finally
-    Async.block server.retire
+    let failed ← try
+        Async.block server.retire
+        pure false
+      catch _ => pure true
     Async.block bootstrap.close
+    expect failed "retirement ignored the TLS writer failure"
 
 def fatalTlsTest : IO Unit := do
   for truncated in [true, false] do
@@ -545,14 +783,19 @@ def insecureIdentityTest (identity : Tls.Identity) : IO Unit := do
   expect (result matches .error { kind := .invalidArgument, .. })
     "insecure client credentials passed preflight"
 
-def main : IO Unit := do
+public def main : IO Unit := do
   http1Integration
+  plainOpeningDeadlineTest
   http2Integration
   secureHttp1Integration .http1Only "localhost" (some "http/1.1")
   secureHttp1Integration .negotiate "127.0.0.1" none
   secureHttp1Integration .http1Only "[::1]" none
+  http1TlsHandoffTest
   pendingTlsTest
   tlsWriterFailureTest
+  tlsRejectionDrainTest
+  connectionFatalTlsTest
+  peerFatalTlsTest
   fatalTlsTest
   tlsShutdownTest true
   tlsShutdownTest false

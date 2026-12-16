@@ -309,6 +309,14 @@ def main : IO Unit := do
     "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=" "AAAAAAAAAAAAAAAAAAAAAAAAAAAA"
   let (wrongAcceptHead, _) ← parseWhole .response wrongAccept.toUTF8
   expectError "wrong server accept" (validateServerResponse offer wrongAcceptHead)
+  for protocols in ["h2c, websocket", "websocket, websocket", "websocket\r\nUpgrade: h2c"] do
+    let extraUpgrade := responseText.replace "Upgrade: websocket" ("Upgrade: " ++ protocols)
+    let (head, _) ← parseWhole .response extraUpgrade.toUTF8
+    expectError "101 with multiple Upgrade protocols" (validateServerResponse offer head)
+  let (caseInsensitiveHead, _) ← parseWhole .response
+    (responseText.replace "Upgrade: websocket" "Upgrade: WebSocket").toUTF8
+  discard <| take "case-insensitive 101 Upgrade protocol"
+    (validateServerResponse offer caseInsensitiveHead)
   let unofferedResponse := responseText.replace "\r\n\r\n"
     "\r\nSec-WebSocket-Protocol: other\r\n\r\n"
   let (unofferedHead, _) ← parseWhole .response unofferedResponse.toUTF8

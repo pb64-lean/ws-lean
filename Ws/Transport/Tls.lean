@@ -194,18 +194,21 @@ private def make (socket : TCP.Socket.Client) (initialInbound : ByteArray)
     finishSendImpl := fun _ => finishSend finishState finishRequested checkFinish
     abortImpl := do
       stop
-      -- The session owns its record writer.  Stopping it synchronously wakes
-      -- acknowledged sends without launching teardown that could outlive the
-      -- connection owner's retained retirement action.
+      -- The session wakes pending sends immediately. Only a committed local
+      -- fatal alert may still drain in retireOwned, before TCP shutdown.
       abortSession
     retireImpl := fun _ => do
       stop
       try Async.ofAsyncTask finishTask catch _ => pure ()
       retireSession
+      -- A successful finishSend only confirms admission of close_notify.
+      -- The socket write can still fail while retireOwned joins the writer.
+      if let some error ← writerFailure? then throw error
   }
 
-/-- Adapt a verified client TLS session for HTTP/1 WebSocket traffic.  The
-selected ALPN must be checked by the caller before construction. -/
+/-- Adapt a verified client TLS session for HTTP/1 WebSocket traffic. The
+caller must check ALPN and resolve unsolicited application data before the
+first request. Only supply buffered input belonging to a started exchange. -/
 def ofClientSession (session : Http2.Tls.ClientSession)
     (initialInbound : ByteArray := ByteArray.empty) (config : Config := {}) :
     IO ByteStream :=

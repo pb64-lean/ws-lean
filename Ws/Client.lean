@@ -1,5 +1,8 @@
 module
 
+import HaclStar.Random
+import Std.Data.HashMap
+import Ws.Internal.Async
 public import Http2.Client
 public import Http2.NameResolver
 public import Http2.TrustAnchors
@@ -96,45 +99,29 @@ structure Connected where
   compression? : Option PerMessageDeflate.Parameters
   version : Transport.Version
 
-private structure AttemptCoordinator where
-  active : Array String := #[]
-  deriving Inhabited
-
-private initialize attemptCoordinator : Std.Mutex AttemptCoordinator ← Std.Mutex.new {}
+private initialize attemptCoordinator : Std.Mutex (Std.HashMap String Std.CancellationToken) ←
+  Std.Mutex.new {}
 
 private def failure (kind : ErrorKind) (message : String) : Error := { kind, message }
 
-private def releaseAttempt (key : String) : BaseIO Unit := do
-  attemptCoordinator.atomically do
-    modify fun state => { state with active := state.active.filter (· != key) }
-
-private partial def acquireAttempt (key : String)
-    (cancellation : Std.CancellationToken) : Async Unit := do
-  if ← IO.checkCanceled then
-    throw (IO.userError "connection-attempt lease was cancelled")
-  if ← cancellation.isCancelled then
-    throw (IO.userError "connection-attempt lease was cancelled")
-  let acquired ← attemptCoordinator.atomically do
-    let state ← get
-    if state.active.contains key then
-      pure false
-    else
-      set { state with active := state.active.push key }
-      pure true
-  unless acquired do
-    Std.Async.sleep (Std.Time.Millisecond.Offset.ofNat 1)
-    acquireAttempt key cancellation
-
+/-- Each address has one live attempt. The release signal is sticky so an
+attempt ending between the lookup and selector registration cannot be missed. -/
 private def withAttempt (key : String) (cancellation : Std.CancellationToken)
     (action : Async α) : Async α := do
-  acquireAttempt key cancellation
-  try
-    let result ← action
-    releaseAttempt key
-    pure result
-  catch error =>
-    releaseAttempt key
-    throw error
+  let released ← Std.CancellationToken.new
+  repeat
+    if (← IO.checkCanceled) || (← cancellation.isCancelled) then
+      throw (IO.userError "connection-attempt lease was cancelled")
+    let previous? ← attemptCoordinator.atomically do
+      let active ← get
+      if let some previous := active[key]? then return some previous
+      set (active.insert key released)
+      return none
+    let some previous := previous? | break
+    Selectable.one #[.case previous.selector pure, .case cancellation.selector pure]
+  try action finally
+    attemptCoordinator.atomically do modify (·.erase key)
+    discard <| Http2.CancellationToken.cancel released
 
 private def ofProtocol (error : Ws.Error) : Error :=
   failure (if error.kind == .invalidArgument then .invalidArgument else .handshake) error.message
@@ -187,134 +174,55 @@ private def http2Config (config : Config) (address : Http2.NameResolver.Address)
   maxCompressedHeaderBlockSize := config.connection.limits.maxHandshakeBytes
 }
 
-private partial def awaitAsyncTaskWithin (task : AsyncTask α) (remainingMs : Nat)
-    (cancellation? : Option Std.CancellationToken := none) :
-    Async Bool := do
-  if ← IO.hasFinished task then
-    pure true
-  else if remainingMs == 0 then
-    pure false
-  else
-    if let some cancellation := cancellation? then
-      if (← IO.checkCanceled) || (← cancellation.isCancelled) then return false
-    let slice := min remainingMs 10
-    Std.Async.sleep (Std.Time.Millisecond.Offset.ofNat slice)
-    awaitAsyncTaskWithin task (remainingMs - slice) cancellation?
-
-private partial def openingTransportOperation (stream : Transport.ByteStream)
-    (cancellation : Std.CancellationToken)
-    (operation : Async (Except Transport.Failure α)) :
-    Async (Except Transport.Failure α) := do
-  if ← IO.checkCanceled then
-    stream.abort
-    return .error (Transport.Failure.cancelled "WebSocket opening was cancelled")
-  if ← cancellation.isCancelled then
-    stream.abort
-    return .error (Transport.Failure.cancelled "WebSocket opening was cancelled")
-  let task ← Async.toIO operation
-  let rec wait : Async (Except Transport.Failure α) := do
-    if ← IO.hasFinished task then
-      Async.ofAsyncTask task
-    else if (← IO.checkCanceled) || (← cancellation.isCancelled) then
-      stream.abort
-      -- The adapter retains its native continuation. Give it bounded time to
-      -- observe abort without registering a losing task callback.
-      if ← awaitAsyncTaskWithin task 200 then
-        try discard <| Async.ofAsyncTask task catch _ => pure ()
-      pure (.error (Transport.Failure.cancelled "WebSocket opening was cancelled"))
-    else
-      Std.Async.sleep (Std.Time.Millisecond.Offset.ofNat 1)
-      wait
-  wait
-
-private def withOpeningCancellation (stream : Transport.ByteStream)
-    (cancellation : Std.CancellationToken) : Transport.ByteStream := {
-  stream with
-  recvImpl := fun _ => openingTransportOperation stream cancellation stream.recv?
-  sendImpl := fun bytes => openingTransportOperation stream cancellation (stream.send bytes)
-  finishSendImpl := fun _ => openingTransportOperation stream cancellation stream.finishSend
-}
-
 private inductive Timed (α : Type) where
   | completed (value : α)
   | expired
   | cancelled
 
-private structure OpeningState where
-  completed : Bool := false
-  stopped : Bool := false
+private structure Opening where
+  cancellation : Std.CancellationToken
+  deadlineMs : Nat
+  /-- Registered only during Upgrade, so cancellation can wake a blocked
+  read or write without wrapping the stream transferred to the runtime. -/
+  upgrading : IO.Ref (Option Transport.ByteStream)
 
 private def disposeConnected (result : Except Error Connected) : Async Unit := do
   if let .ok connected := result then
     Connection.requestAbort connected.connection
     try discard <| Connection.wait connected.connection catch _ => pure ()
 
-private partial def awaitCommittedOpening
-    (task : AsyncTask (Option (Except Error Connected))) :
-    Async (Except Error Connected) := do
-  if ← IO.hasFinished task then
-    match ← Async.ofAsyncTask task with
-    | some value => pure value
-    | none => pure (.error (failure .runtime "WebSocket opening result was dropped"))
-  else
-    Std.Async.sleep (Std.Time.Millisecond.Offset.ofNat 1)
-    awaitCommittedOpening task
-
-private partial def awaitOpening (task : AsyncTask (Option (Except Error Connected)))
-    (state : Std.Mutex OpeningState) (combined : Std.CancellationToken)
-    (caller? : Option Std.CancellationToken) (remainingMs : Nat) :
-    Async (Timed (Except Error Connected)) := do
-  if ← IO.hasFinished task then
-    match ← Async.ofAsyncTask task with
-    | some value => return .completed value
-    | none => return .expired
-  let callerCancelled ← match caller? with
-    | none => pure false
-    | some caller => caller.isCancelled
-  let forcedCancelled ← IO.checkCanceled
-  if forcedCancelled || callerCancelled || remainingMs == 0 then
-    let won ← state.atomically do
-      let current ← get
-      if current.completed then pure false
-      else
-        set { current with stopped := true }
-        pure true
-    if !won then
-      pure (.completed (← awaitCommittedOpening task))
-    else
-      discard <| Http2.CancellationToken.cancel combined
-      -- Native DNS/connect promises may still be in flight. Their retained
-      -- action owns eventual socket and lease cleanup; caller latency remains
-      -- bounded without force-cancelling that cleanup continuation.
-      if ← awaitAsyncTaskWithin task 200 then
-        try discard <| Async.ofAsyncTask task catch _ => pure ()
-      pure (if forcedCancelled || callerCancelled then .cancelled else .expired)
-  else
-    let slice := min remainingMs 10
-    Std.Async.sleep (Std.Time.Millisecond.Offset.ofNat slice)
-    awaitOpening task state combined caller? (remainingMs - slice)
+private def callerCancelled (caller? : Option Std.CancellationToken) : BaseIO Bool := do
+  if ← IO.checkCanceled then return true
+  match caller? with
+  | none => pure false
+  | some caller => caller.isCancelled
 
 private def withOpeningTimeout (milliseconds : Nat)
     (caller? : Option Std.CancellationToken)
-    (action : Std.CancellationToken → Async (Except Error Connected)) :
+    (action : Opening → Async (Except Error Connected)) :
     Async (Timed (Except Error Connected)) := do
-  if let some caller := caller? then
-    if ← caller.isCancelled then return .cancelled
-  let cancellation ← Std.CancellationToken.new
-  let state ← Std.Mutex.new {}
-  let actionTask ← Async.toIO do
-    let value ← action cancellation
-    let won ← state.atomically do
-      let current ← get
-      if current.stopped then pure false
-      else
-        set { current with completed := true }
-        pure true
-    if won then pure (some value)
-    else
-      disposeConnected value
-      pure none
-  awaitOpening actionTask state cancellation caller? milliseconds
+  if ← callerCancelled caller? then return .cancelled
+  let opening : Opening := {
+    deadlineMs := (← IO.monoMsNow) + milliseconds
+    cancellation := ← Std.CancellationToken.new
+    upgrading := ← IO.mkRef none
+  }
+  let task ← EAsync.asTask (action opening)
+  let remaining := opening.deadlineMs - (← IO.monoMsNow)
+  let ready ← Ws.Internal.waitTaskWithin task remaining caller?
+  -- A ready task can race cancellation or expiry. Only this monitor commits
+  -- the result, after checking both again at the absolute deadline.
+  let cancelled ← callerCancelled caller?
+  if ready && !cancelled && (← IO.monoMsNow) < opening.deadlineMs then
+    return .completed (← Async.ofAsyncTask task)
+  discard <| Http2.CancellationToken.cancel opening.cancellation
+  if let some stream ← opening.upgrading.get then stream.abort
+  -- Never cancel this continuation. A native DNS/connect can settle after
+  -- the grace period, and even a successfully opened connection now loses.
+  let cleanup ← Async.toIO do disposeConnected (← Async.ofAsyncTask task)
+  if ← Ws.Internal.waitTaskWithin cleanup 200 then
+    try Async.ofAsyncTask cleanup catch _ => pure ()
+  pure (if cancelled then .cancelled else .expired)
 
 private def retireStream (stream : Transport.ByteStream)
     (gracefulUntil? : Option Std.CancellationToken := none) : Async Unit := do
@@ -322,8 +230,10 @@ private def retireStream (stream : Transport.ByteStream)
     | none => pure true
     | some cancellation => pure ((← IO.checkCanceled) || (← cancellation.isCancelled))
   if abort then stream.abort
-  let task ← Async.toIO stream.retire
-  if ← awaitAsyncTaskWithin task 200 (if abort then none else gracefulUntil?) then
+  let deadline := (← IO.monoMsNow) + 200
+  let task ← EAsync.asTask stream.retire
+  if ← Ws.Internal.waitTaskWithin task (deadline - (← IO.monoMsNow))
+      (if abort then none else gracefulUntil?) then
     try Async.ofAsyncTask task catch _ => stream.abort
   else
     -- Wake an obstructed TLS writer before cancelling its retained join.
@@ -351,24 +261,39 @@ private def startRuntime (stream : Transport.ByteStream) (config : Config)
         connection, subprotocol?, compression?, version := stream.version })
 
 private def openHttp1 (stream : Transport.ByteStream) (config : Config)
-    (cancellation : Std.CancellationToken) :
+    (opening : Opening) (beforeRequest : Async Unit := pure ()) :
     Async (Except Error Connected) := do
+  let cancellation := opening.cancellation
   let offeredExtensions ← match extensions config.compression? with
     | .ok values => pure values
     | .error error =>
         retireStream stream
         return .error error
-  let nonce ← IO.getRandomBytes 16
+  let nonce ← try HaclStar.Random.bytes 16 catch error =>
+    retireStream stream
+    return .error (failure .runtime (toString error))
   let offer ← match Handshake.Http1.ClientOffer.create config.endpoint nonce
       config.subprotocols offeredExtensions config.origin? config.extraHeaders with
     | .ok offer => pure offer
     | .error error =>
         retireStream stream
         return .error (ofProtocol error)
-  match ← Transport.Http1.clientUpgrade stream offer config.connection.limits with
+  try beforeRequest catch error =>
+    retireStream stream
+    return .error (failure .tls (toString error))
+  let upgraded ← try
+      opening.upgrading.set (some stream)
+      Http2.Tls.checkHandshake (some cancellation) (some opening.deadlineMs) "HTTP/1 Upgrade"
+      Transport.Http1.clientUpgrade stream offer config.connection.limits
+    catch error =>
+      retireStream stream
+      return .error (failure .transport (toString error))
+    finally
+      opening.upgrading.set none
+  match upgraded with
   | .error error =>
-      -- A complete rejection or authenticated EOF still permits the TLS
-      -- writer to flush close_notify during retirement.
+      -- Preserve the upgrade error. TLS abort wakes ordinary writes and
+      -- leaves a locally generated fatal alert for the bounded retirement.
       let graceful := error.rejectionStatus?.isSome || error.kind == .unexpectedEof
       retireStream stream (if graceful then some cancellation else none)
       pure (.error (failure (if error.kind == .transport then .transport else .handshake)
@@ -452,8 +377,8 @@ private def openHttp2 (parent : Http2.Client.Connection) (config : Config)
       | .error error => pure (.error { error })
 
 private def plaintext (address : Http2.NameResolver.Address) (config : Config)
-    (cancellation : Std.CancellationToken) :
-    Async (Except Error Connected) := do
+    (opening : Opening) : Async (Except Error Connected) := do
+  let cancellation := opening.cancellation
   if config.versionPolicy == .http2Only then
     try
       let parent ← Http2.Client.connectAsync (http2Config config address) (some cancellation)
@@ -470,9 +395,8 @@ private def plaintext (address : Http2.NameResolver.Address) (config : Config)
         try socket.shutdown catch _ => pure ()
         return .error (failure .timeout "WebSocket TCP opening was cancelled")
       socket.noDelay
-      let stream := withOpeningCancellation
-        (← Transport.Plain.ofSocket socket { readSize := config.readSize }) cancellation
-      openHttp1 stream config cancellation
+      let stream ← Transport.Plain.ofSocket socket { readSize := config.readSize }
+      openHttp1 stream config opening
     catch error =>
       try socket.shutdown catch _ => pure ()
       pure (.error (failure .transport (toString error)))
@@ -506,29 +430,37 @@ private def tlsConfig (config : Config) (anchors? : Option String)
   }
 
 private def openTlsHttp1 (bootstrap : Http2.Client.TlsBootstrap) (config : Config)
-    (cancellation : Std.CancellationToken) : Async (Except Error Connected) := do
-  let stream := withOpeningCancellation
-    (← Transport.Tls.ofClientSession bootstrap.session
-      bootstrap.initialInbound { readSize := config.readSize }) cancellation
-  openHttp1 stream config cancellation
+    (opening : Opening) : Async (Except Error Connected) := do
+  let stream ← try
+      Transport.Tls.ofClientSession bootstrap.session .empty { readSize := config.readSize }
+    catch error =>
+      bootstrap.close
+      return .error (failure .tls (toString error))
+  -- Bootstrap performs the first HTTP/1 boundary check. Recheck after
+  -- constructing the offer, just before GET, under that same deadline.
+  openHttp1 stream config opening <|
+    bootstrap.session.ensureNoUnsolicitedApplicationData bootstrap.initialInbound
+      opening.deadlineMs (some opening.cancellation)
 
 private def retrySecureHttp1 (address : Http2.NameResolver.Address) (config : Config)
-    (anchors? : Option String) (cancellation : Std.CancellationToken) :
+    (anchors? : Option String) (opening : Opening) :
     Async (Except Error Connected) := do
+  let cancellation := opening.cancellation
   let bootstrap ← try
       Http2.Client.bootstrapTlsAsync (http2Config config address)
-        (tlsConfig config anchors? #["http/1.1"]) (some cancellation)
+        (tlsConfig config anchors? #["http/1.1"]) (some cancellation) (some opening.deadlineMs)
     catch error => return .error (failure .tls (toString error))
   match ← bootstrap.session.alpnSelected with
-  | some "http/1.1" | none => openTlsHttp1 bootstrap config cancellation
+  | some "http/1.1" | none => openTlsHttp1 bootstrap config opening
   | some protocol =>
       bootstrap.close
       pure (.error (failure .alpn
         s!"HTTP/1 fallback selected unsupported ALPN protocol {protocol}"))
 
 private def secure (address : Http2.NameResolver.Address) (config : Config)
-    (cancellation : Std.CancellationToken) :
+    (opening : Opening) :
     Async (Except Error Connected) := do
+  let cancellation := opening.cancellation
   let anchors? ← match ← trustAnchors config.security with
     | .ok anchors => pure anchors
     | .error error => return .error error
@@ -538,7 +470,7 @@ private def secure (address : Http2.NameResolver.Address) (config : Config)
     | .http2Only => #["h2"]
   let bootstrap ← try
       Http2.Client.bootstrapTlsAsync (http2Config config address)
-        (tlsConfig config anchors? protocols) (some cancellation)
+        (tlsConfig config anchors? protocols) (some cancellation) (some opening.deadlineMs)
     catch error => return .error (failure .tls (toString error))
   let selected ← bootstrap.session.alpnSelected
   match selected with
@@ -550,7 +482,7 @@ private def secure (address : Http2.NameResolver.Address) (config : Config)
         let adopted ← IO.mkRef (none : Option Http2.Client.Connection)
         let result : Except Http2OpenError Connected ← try
             let parent ← Http2.Client.Connection.adoptTlsH2Async
-              (http2Config config address) bootstrap (some cancellation)
+              (http2Config config address) bootstrap (some cancellation) (some opening.deadlineMs)
             adopted.set (some parent)
             openHttp2 parent config cancellation
           catch error =>
@@ -566,14 +498,14 @@ private def secure (address : Http2.NameResolver.Address) (config : Config)
               -- SETTINGS arrive. HTTP/1.1 requires a fresh TLS connection and
               -- an HTTP/1-only ALPN offer; the same outer token and IP lease
               -- continue to own this retry.
-              retrySecureHttp1 address config anchors? cancellation
+              retrySecureHttp1 address config anchors? opening
             else pure (.error error.error)
   | some "http/1.1" =>
       if config.versionPolicy == .http2Only then
         bootstrap.close
         pure (.error (failure .alpn "server selected HTTP/1.1 for an HTTP/2-only connection"))
       else
-        openTlsHttp1 bootstrap config cancellation
+        openTlsHttp1 bootstrap config opening
   | some protocol =>
       bootstrap.close
       pure (.error (failure .alpn s!"server selected unsupported ALPN protocol {protocol}"))
@@ -582,7 +514,7 @@ private def secure (address : Http2.NameResolver.Address) (config : Config)
         bootstrap.close
         pure (.error (failure .alpn "server did not negotiate h2"))
       else
-        openTlsHttp1 bootstrap config cancellation
+        openTlsHttp1 bootstrap config opening
 
 private def preflight (config : Config) : Except Error Unit := do
   if config.openingTimeoutMs == 0 then
@@ -630,26 +562,27 @@ private def preflight (config : Config) : Except Error Unit := do
     | .ok _ => pure ()
     | .error error => throw (ofProtocol error)
 
-private def connectOpeningCore (config : Config) (cancellation : Std.CancellationToken) :
+private def connectOpeningCore (config : Config) (opening : Opening) :
     Async (Except Error Connected) := do
+  let cancellation := opening.cancellation
   let addresses ← match ← resolveAddresses config.endpoint cancellation with
     | .ok addresses => pure addresses
     | .error error => return .error error
   let mut lastError := failure .transport "all resolved WebSocket addresses failed"
   for address in addresses do
-    if ← cancellation.isCancelled then
+    if (← cancellation.isCancelled) || (← IO.monoMsNow) >= opening.deadlineMs then
       return .error (failure .timeout "WebSocket connection establishment was cancelled")
     let result ← withAttempt address.numericHost cancellation <|
-      if config.endpoint.scheme.secure then secure address config cancellation
-      else plaintext address config cancellation
+      if config.endpoint.scheme.secure then secure address config opening
+      else plaintext address config opening
     match result with
     | .ok connected => return .ok connected
     | .error error => lastError := error
   pure (.error lastError)
 
-private def connectOpening (config : Config) (cancellation : Std.CancellationToken) :
+private def connectOpening (config : Config) (opening : Opening) :
     Async (Except Error Connected) := do
-  try connectOpeningCore config cancellation catch error =>
+  try connectOpeningCore config opening catch error =>
     pure (.error (failure .transport (toString error)))
 
 private def connectAsyncWithCaller (config : Config)

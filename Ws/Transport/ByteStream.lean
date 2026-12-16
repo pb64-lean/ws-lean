@@ -81,9 +81,10 @@ def finishSend (stream : ByteStream) : Async (Except Failure Unit) :=
 def abort (stream : ByteStream) : IO Unit :=
   stream.abortImpl
 
-/-- Retire resources after graceful completion or `abort`.  The connection
-owner retains and joins this exact action; implementations must not launch
-detached teardown tasks from `abortImpl`. -/
+/-- Retire resources after graceful completion or `abort`. The connection
+owner retains and joins this exact action. A write queued by `finishSend`
+can still fail during retirement, in which case this action throws an IO
+error. Implementations must not launch detached teardown from `abortImpl`. -/
 def retire (stream : ByteStream) : Async Unit :=
   stream.retireImpl ()
 

@@ -254,11 +254,15 @@ private def ensureNoResponseBodyFields (headers : Headers) : Except Error Unit :
   unless (Headers.getAll headers "content-length").isEmpty do
     throw (Error.handshake "a 101 WebSocket response cannot contain Content-Length")
 
-private def requireUpgradeFields (headers : Headers) : Except Error Unit := do
+private def requireUpgradeFields (headers : Headers) (response : Bool) : Except Error Unit := do
   let connection ← Headers.tokenItems headers "connection"
   unless connection.any fun value => value.toLower == "upgrade" do
     throw (Error.handshake "HTTP Connection field does not contain Upgrade")
   let upgrades ← Headers.commaItems headers "upgrade"
+  -- A request may offer alternatives. Our client only offers websocket,
+  -- so a 101 cannot select an additional protocol, even in a separate field.
+  if response && upgrades.size != 1 then
+    throw (Error.handshake "HTTP 101 Upgrade must select only websocket")
   let mut websocket := false
   for item in upgrades do
     let slashCount := item.toList.count 0x2f
@@ -445,7 +449,7 @@ def validateClientRequest (head : Head) : Except Error ServerRequest := do
   unless line.version.supportsWebSocket do
     throw (Error.handshake "WebSocket opening request requires HTTP/1.1 or later")
   ensureNoMessageBody head.headers
-  requireUpgradeFields head.headers
+  requireUpgradeFields head.headers (response := false)
   let authority ← Headers.requireUniqueAscii head.headers "host"
   let target ← validateRequestTarget line.target authority
   let key ← Headers.requireUniqueAscii head.headers "sec-websocket-key"
@@ -495,7 +499,7 @@ def validateServerResponse (offer : ClientOffer) (head : Head) :
   unless line.status == 101 do
     throw (Error.handshake s!"WebSocket opening response status is {line.status}, not 101")
   ensureNoResponseBodyFields head.headers
-  requireUpgradeFields head.headers
+  requireUpgradeFields head.headers (response := true)
   let accepted ← Headers.requireUniqueAscii head.headers "sec-websocket-accept"
   unless (Headers.getAll head.headers "host").isEmpty &&
       (Headers.getAll head.headers "origin").isEmpty &&

@@ -9,6 +9,7 @@ def _canonical_native_label(value):
 WS_OWN_NATIVE_TARGETS = [
     _canonical_native_label("//native:byte_array_utf8"),
     _canonical_native_label("//native:lean_runtime_headers"),
+    _canonical_native_label("//native:pending_task"),
     _canonical_native_label("//native:utf8"),
     _canonical_native_label("//native:ws_deflate_ffi"),
 ]
