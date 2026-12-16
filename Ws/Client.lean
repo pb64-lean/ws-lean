@@ -307,11 +307,15 @@ private def openHttp1 (stream : Transport.ByteStream) (config : Config)
       startRuntime stream config accepted.subprotocol? parameters cancellation
 
 private def ownHttp2Connection (stream : Transport.ByteStream)
-    (parent : Http2.Client.Connection) : Transport.ByteStream := {
+    (closeParent : Async Unit) : Transport.ByteStream := {
   stream with
   retireImpl := fun _ => do
-    try Http2.Client.close parent catch _ => pure ()
-    try stream.retire catch _ => pure ()
+    -- Closing the parent first would fail a tunnel still awaiting END_STREAM.
+    -- Always close it, but preserve a tunnel failure if both operations fail.
+    let tunnel ← observing stream.retire
+    let parent ← observing closeParent
+    Async.ofExcept tunnel
+    Async.ofExcept parent
 }
 
 private structure Http2OpenError where
@@ -371,7 +375,7 @@ private def openHttp2 (parent : Http2.Client.Connection) (config : Config)
             try tunnel.cancel catch _ => pure ()
             Http2.Client.close parent
             return .error { error }
-      let stream := ownHttp2Connection (← Transport.Http2.ofTunnel tunnel) parent
+      let stream := ownHttp2Connection (← Transport.Http2.ofTunnel tunnel) (Http2.Client.close parent)
       match ← startRuntime stream config accepted.subprotocol? parameters cancellation with
       | .ok connected => pure (.ok connected)
       | .error error => pure (.error { error })

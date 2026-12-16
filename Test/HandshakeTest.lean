@@ -321,6 +321,12 @@ def main : IO Unit := do
     "\r\nSec-WebSocket-Protocol: other\r\n\r\n"
   let (unofferedHead, _) ← parseWhole .response unofferedResponse.toUTF8
   expectError "unoffered selected protocol" (validateServerResponse offer unofferedHead)
+  for value in ["chat,", "chat\r\nSec-WebSocket-Protocol:"] do
+    let malformed := responseText.replace "\r\n\r\n"
+      s!"\r\nSec-WebSocket-Protocol: {value}\r\n\r\n"
+    let (malformedHead, _) ← parseWhole .response malformed.toUTF8
+    expectError s!"malformed response subprotocol {repr value}"
+      (validateServerResponse offer malformedHead)
   let unofferedExtension := responseText.replace "\r\n\r\n"
     "\r\nSec-WebSocket-Extensions: not-offered\r\n\r\n"
   let (unofferedExtensionHead, _) ← parseWhole .response unofferedExtension.toUTF8

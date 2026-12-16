@@ -27,6 +27,7 @@ private inductive SendPhase where
   | open
   | finishing
   | finished
+  | failed (error : Failure)
   | aborted
   deriving Inhabited, BEq
 
@@ -34,7 +35,7 @@ private structure SendState where
   phase : SendPhase := .open
   active : Bool := false
   pending? : Option (IO.Promise (Except Failure Unit)) := none
-  retired : Bool := false
+  shutdown? : Option (AsyncTask Unit) := none
 
 private inductive WriteOperation where
   | send (bytes : ByteArray)
@@ -53,6 +54,7 @@ private inductive Claim where
   | waiting (completion : IO.Promise (Except Failure Unit))
   | busy
   | finished
+  | failed (error : Failure)
   | aborted
 
 private def claimSend (state : Std.Mutex SendState)
@@ -61,7 +63,7 @@ private def claimSend (state : Std.Mutex SendState)
     let current ← get
     match current.phase with
     | .aborted => pure .aborted
-    | .finishing | .finished => pure .finished
+    | .finishing | .finished | .failed _ => pure .finished
     | .open =>
         if current.active then
           pure .busy
@@ -76,6 +78,7 @@ private def claimFinish (state : Std.Mutex SendState)
     match current.phase with
     | .aborted => pure .aborted
     | .finished => pure .finished
+    | .failed error => pure (.failed error)
     | .finishing =>
         match current.pending? with
         | some pending => pure (.waiting pending)
@@ -166,16 +169,17 @@ private def recv (socket : TCP.Socket.Client) (config : Config)
     pure (.error (Failure.io "receive" error))
 
 private def completeWrite (state : Std.Mutex SendState) (request : WriteRequest)
-    (result : Except Failure Unit) : IO Unit := do
-  state.atomically do
+    (result : Except Failure Unit) : BaseIO Unit := do
+  let result ← state.atomically do
     let current ← get
-    if current.phase != .aborted then
-      let phase := match result with
-        | .error _ => .finished
-        | .ok _ => match request.operation with
-          | .send _ => current.phase
-          | .finish => .finished
-      set { current with phase, active := false, pending? := none }
+    if current.phase == .aborted then return .error Failure.cancelled
+    let phase := match result with
+      | .error error => .failed error
+      | .ok _ => match request.operation with
+        | .send _ => current.phase
+        | .finish => .finished
+    set { current with phase, active := false, pending? := none }
+    pure result
   request.completion.resolve result
 
 /-- A completed task is safe to read immediately. Pending tasks keep a cheap,
@@ -189,10 +193,32 @@ private def recvReady (requests : Std.CloseableChannel α) : Async (Option α) :
   if let some value ← requests.tryRecv then return some value
   awaitReady (← requests.recv)
 
-private def sendReady (requests : Std.CloseableChannel α) (value : α) :
-    Async (Except Std.CloseableChannel.Error Unit) := do
-  if ← requests.trySend value then return .ok ()
-  awaitReady (← requests.send value)
+/-- TCP shutdown is one-shot. Retirement must observe the exact task started
+by finishSend, including its error or an abort racing its completion. -/
+private def shutdownOnce (socket : TCP.Socket.Client) : AtomicT SendState IO (AsyncTask Unit) := do
+  if let some task := (← get).shutdown? then return task
+  let task ← Async.toIO socket.shutdown
+  modify fun state => { state with shutdown? := some task }
+  return task
+
+private def write (socket : TCP.Socket.Client) (state : Std.Mutex SendState)
+    (operation : WriteOperation) : Async (Except Failure Unit) := do
+  -- Register the native operation under the same lock as abort. Async.toIO
+  -- starts the TCP request synchronously. Only await it after unlocking.
+  let pending? : Option (AsyncTask Unit) ← state.atomically (m := IO) do
+    if (← get).phase == .aborted then return none
+    match operation with
+    | .send bytes => return some (← Async.toIO (socket.send bytes))
+    | .finish => return some (← shutdownOnce socket)
+  let some pending := pending? | return .error Failure.cancelled
+  try
+    Async.ofAsyncTask pending
+    pure (.ok ())
+  catch error =>
+    let name := match operation with
+      | .send _ => "send"
+      | .finish => "finish send"
+    pure (.error (Failure.io name error))
 
 private partial def writerLoop (socket : TCP.Socket.Client)
     (state : Std.Mutex SendState) (requests : Std.CloseableChannel WriteRequest) :
@@ -200,19 +226,7 @@ private partial def writerLoop (socket : TCP.Socket.Client)
   match ← recvReady requests with
   | none => pure ()
   | some request =>
-      let result : Except Failure Unit ← try
-        match request.operation with
-        | .send bytes =>
-            socket.send bytes
-            pure (.ok ())
-        | .finish =>
-            socket.shutdown
-            pure (.ok ())
-      catch error =>
-        let operation := match request.operation with
-          | .send _ => "send"
-          | .finish => "finish send"
-        pure (.error (Failure.io operation error))
+      let result ← write socket state request.operation
       completeWrite state request result
       match result, request.operation with
       | .ok _, .send _ => writerLoop socket state requests
@@ -220,77 +234,61 @@ private partial def writerLoop (socket : TCP.Socket.Client)
           discard <| requests.close.toBaseIO
           pure ()
 
-private def submit (state : Std.Mutex SendState)
+/-- Sends suspend cooperatively. Half-close waits on its dedicated thread.
+Both use the same admission and completion logic, including abort races. -/
+private def submit [Monad m] [MonadLiftT BaseIO m] (wait : {α : Type} → Task α → m α)
+    (state : Std.Mutex SendState)
     (requests : Std.CloseableChannel WriteRequest) (operation : WriteOperation) :
-    Async (Except Failure Unit) := do
+    m (Except Failure Unit) := do
   let completion ← IO.Promise.new
   let claim ← match operation with
     | .send _ => claimSend state completion
     | .finish => claimFinish state completion
-  match claim with
-  | .busy =>
-      pure (.error (Failure.protocol "concurrent transport writes are not supported"))
-  | .finished =>
-      match operation with
-      | .finish => pure (.ok ())
-      | .send _ => pure (.error (Failure.closed "transport send direction is closed"))
-  | .aborted => pure (.error (Failure.cancelled "transport was cancelled"))
-  | .waiting pending =>
-      match ← awaitReady pending.result? with
-      | some result => pure result
-      | none => pure (.error (Failure.closed "transport writer completion was dropped"))
-  | .claimed =>
-      match ← sendReady requests { operation, completion } with
-      | .error _ =>
-          let failure := Failure.closed "transport writer is closed"
-          completeWrite state { operation, completion } (.error failure)
-          pure (.error failure)
-      | .ok _ =>
-          match ← awaitReady completion.result? with
-          | some result => pure result
-          | none => pure (.error (Failure.closed "transport writer completion was dropped"))
-
-private def retireFinishedTask (task : AsyncTask α) : Async Unit := do
-  if ← IO.hasFinished task then
-    try discard <| Async.ofAsyncTask task catch _ => pure ()
+  let pending ← match claim with
+    | .busy => return .error (Failure.protocol "concurrent transport writes are not supported")
+    | .finished =>
+        match operation with
+        | .finish => return .ok ()
+        | .send _ => return .error (Failure.closed "transport send direction is closed")
+    | .failed error => return .error error
+    | .aborted => return .error Failure.cancelled
+    | .waiting pending => pure pending
+    | .claimed =>
+        let request := { operation, completion : WriteRequest }
+        unless ← requests.trySend request do
+          if let .error _ ← wait (← requests.send request) then
+            -- Read the same result as joiners if abort won the race.
+            completeWrite state request (.error (Failure.closed "transport writer is closed"))
+        pure completion
+  match ← wait pending.result? with
+  | some result => pure result
+  | none => pure (.error (Failure.closed "transport writer completion was dropped"))
 
 private def abortWriter (state : Std.Mutex SendState)
     (requests : Std.CloseableChannel WriteRequest) (owner : AsyncTask Unit) : IO Unit := do
   let pending? ← state.atomically do
     let current ← get
+    if let .failed _ := current.phase then return none
     set { current with phase := .aborted, active := false, pending? := none }
     pure current.pending?
   if let some completion := pending? then
-    completion.resolve (.error (Failure.cancelled "transport was cancelled"))
+    completion.resolve (.error Failure.cancelled)
   discard <| requests.close.toBaseIO
   IO.cancel owner
-
-private def boundedShutdown (socket : TCP.Socket.Client) (timeoutMs : Nat) : Async Unit := do
-  let task ← Async.toIO socket.shutdown
-  unless ← waitTaskWithin task timeoutMs do IO.cancel task
-  retireFinishedTask task
 
 private def retire (socket : TCP.Socket.Client) (state : Std.Mutex SendState)
     (requests : Std.CloseableChannel WriteRequest) (owner : AsyncTask Unit)
     (config : Config) : Async Unit := do
-  let elected ← state.atomically do
-    let current ← get
-    if current.retired then pure false
-    else
-      set { current with retired := true }
-      pure true
-  if elected then
-    discard <| requests.close.toBaseIO
-    unless ← waitTaskWithin owner config.retireTimeoutMs do
-      abortWriter state requests owner
-    retireFinishedTask owner
-    let needsShutdown ← state.atomically do
-      pure ((← get).phase != .finished)
-    if needsShutdown then
-      -- This is the strongest socket-retirement primitive exposed by the
-      -- pinned TCP API. Cancellation bounds the Lean wait; an in-flight native
-      -- write or shutdown promise may remain alive until libuv/OS settlement.
-      boundedShutdown socket config.retireTimeoutMs
+  discard <| requests.close.toBaseIO
+  unless ← waitTaskWithin owner config.retireTimeoutMs do
+    abortWriter state requests owner
+  -- An in-flight native write or shutdown may outlive cooperative cancellation.
+  let shutdown ← state.atomically (m := IO) (shutdownOnce socket)
+  unless ← waitTaskWithin shutdown config.retireTimeoutMs do
+    IO.cancel shutdown
+    throw (IO.userError "plaintext socket shutdown timed out")
+  Async.ofAsyncTask shutdown
+  if ← IO.hasFinished owner then Async.ofAsyncTask owner
 
 /-- Adapt an already-connected plaintext socket.  The returned stream does not
 own connection establishment. Aborting synchronously stops the retained writer,
@@ -306,12 +304,12 @@ def ofSocket (socket : TCP.Socket.Client) (config : Config := {}) : IO ByteStrea
   pure {
     version := .http1
     recvImpl := fun _ => recv socket config abortToken
-    sendImpl := fun bytes => submit sendState requests (.send bytes)
-    finishSendImpl := fun _ => submit sendState requests .finish
+    sendImpl := fun bytes => submit awaitReady sendState requests (.send bytes)
+    finishSendImpl := fun _ => submit FinishIO.awaitTask sendState requests .finish
     abortImpl := do
+      abortWriter sendState requests writer
       discard <| Http2.CancellationToken.cancel abortToken
         (reason := Std.CancellationReason.cancel)
-      abortWriter sendState requests writer
     retireImpl := fun _ => retire socket sendState requests writer config
   }
 

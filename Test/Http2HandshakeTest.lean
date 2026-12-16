@@ -1,4 +1,5 @@
 import Ws.Http2.Handshake
+import Ws.PerMessageDeflate.Negotiation
 
 open Ws
 open Ws.Handshake
@@ -78,14 +79,29 @@ def main : IO Unit := do
     Ws.Http2.Handshake.validateServerRequest request
       { ({} : Limits) with maxHandshakeBytes := 64 }
 
+  let compressionOffer ← take "decode compression offer"
+    (PerMessageDeflate.ClientOffer.ofExtension compression)
+  let selected ← take "compression response"
+    (parseExtensionItem "permessage-deflate; client_max_window_bits=12".toUTF8)
   let response ← take "build response" <| Ws.Http2.Handshake.buildServerResponse serverRequest {
     subprotocol? := some chat
-    extensions := #[compression]
+    extensions := #[selected]
   }
   expect (response.status == 200) "extended CONNECT acceptance did not use status 200"
   let accepted ← take "validate response" (Ws.Http2.Handshake.validateServerResponse offer response)
-  expect (accepted.subprotocol? == some chat && accepted.extensions == #[compression])
+  expect (accepted.subprotocol? == some chat && accepted.extensions == #[selected])
     "extended CONNECT negotiation differs"
+  let parameters ← take "validate compression response" <|
+    PerMessageDeflate.validateClientResponse compressionOffer accepted.extensions
+  expect (parameters.map (·.clientMaxWindowBits) == some 12)
+    "extended CONNECT selected the wrong compression window"
+  expectError "valueless client_max_window_bits response" do
+    let invalid ← Ws.Http2.Handshake.validateServerResponse offer {
+      status := 200
+      headers := Http2.Headers.singleton "sec-websocket-extensions"
+        "permessage-deflate; client_max_window_bits"
+    }
+    PerMessageDeflate.validateClientResponse compressionOffer invalid.extensions
   expectError "HTTP/2 response field-count limit" <|
     Ws.Http2.Handshake.validateServerResponse offer response
       { ({} : Limits) with maxHeaderCount := 1 }
@@ -116,6 +132,14 @@ def main : IO Unit := do
   expectError "HTTP/1 field in extended response" <| Ws.Http2.Handshake.validateServerResponse offer {
     response with headers := response.headers.insert "upgrade" "websocket"
   }
+  expectError "trailing comma in response subprotocol" <|
+    Ws.Http2.Handshake.validateServerResponse offer {
+      status := 200, headers := Http2.Headers.singleton "sec-websocket-protocol" "chat,"
+    }
+  expectError "empty second response subprotocol field" <|
+    Ws.Http2.Handshake.validateServerResponse offer {
+      response with headers := response.headers.insert "sec-websocket-protocol" ""
+    }
   expectError "repeated response extension field" <| Ws.Http2.Handshake.validateServerResponse offer {
     response with
     headers := response.headers.insert "sec-websocket-extensions"

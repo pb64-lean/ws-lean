@@ -24,11 +24,40 @@ def freshRoundTrip (message : ByteArray) (windowBits : UInt8 := 15) : IO Unit :=
   compressor.close
   inflater.close
 
+def exactCompressionLimit (message : ByteArray) (expectedSize? : Option Nat := none) : IO Unit := do
+  let compressor ← take "bounded compressor" (← create .compress 15)
+  let wire ← take "reference compression"
+    (← process compressor message (message.size + 1024).toUInt64)
+  if message.isEmpty then
+    expect (wire == ByteArray.mk #[0x00]) "wrong empty stored block"
+  if let some size := expectedSize? then
+    expect (wire.size == size) "unexpected extra sync block"
+  let exact ← take "exact compression limit"
+    (← process compressor message wire.size.toUInt64 true)
+  expect (exact == wire) "an exact compression limit changed the payload"
+  match ← process compressor message (wire.size - 1).toUInt64 true with
+  | .error .outputLimit => pure ()
+  | _ => throw (IO.userError "compression exceeded its limit by one byte")
+  compressor.close
+
+def expectNeedsDictionary (wire : ByteArray) (size : Nat) : IO Unit := do
+  let fresh ← take "empty dictionary" (← create .decompress 15)
+  match ← process fresh wire size.toUInt64 with
+  | .error .corruptData => pure ()
+  | _ => throw (IO.userError "message did not depend on the preserved dictionary")
+  fresh.close
+
 def main : IO Unit := do
   freshRoundTrip ByteArray.empty
   freshRoundTrip "a".toUTF8
   freshRoundTrip (repeated 4096 "abcdefghabcdefgh") 9
   freshRoundTrip (repeated 4096 "abcdefghabcdefgh") 15
+  exactCompressionLimit ByteArray.empty
+  exactCompressionLimit (repeated 100 "exact fit")
+  -- A stored block with 504 bytes of data occupies 509 bytes. Its sync
+  -- header fits, but LEN/NLEN straddles the first 512-byte allocation.
+  let stored := ByteArray.mk ((Array.range 504).map fun i => (i * i / 13).toUInt8)
+  exactCompressionLimit stored (some 510)
 
   -- RFC 7692 section 7.2.3 payload transformations, without WebSocket
   -- framing or the four-octet marker supplied virtually by Raw.process.
@@ -57,9 +86,31 @@ def main : IO Unit := do
     0xca, 0xc9, 0xc9, 0x07, 0x00]
   let decodedTwo ← take "two-block vector" (← process vectorInflater twoBlocks 5 true)
   expect (decodedTwo == hello) "two-block vector differs"
+  -- The empty stored block completed by the virtual marker may itself be final.
+  let emptyFinal ← take "final empty stored block"
+    (← process vectorInflater (ByteArray.mk #[0x01]) 0)
+  expect (emptyFinal == ByteArray.empty) "final empty stored block produced data"
+  let afterEmptyFinal ← take "context takeover after final empty stored block"
+    (← process vectorInflater takeover 5)
+  expect (afterEmptyFinal == hello) "final empty stored block lost the dictionary"
+  -- The final dynamic block can finish from buffered bits after the 4096-byte
+  -- output buffer fills. The next byte starts a final empty stored block.
+  let dynamicBlock := ByteArray.mk #[
+    0xed, 0xc1, 0x81, 0x00, 0x00, 0x00, 0x00, 0xc3, 0x20, 0xd6, 0xf9,
+    0x4b, 0x1c, 0xe4, 0x55, 0x01, 0x00, 0x00, 0x00, 0x07, 0x06, 0x01]
+  let decodedDynamic ← take "final dynamic block" (← process vectorInflater dynamicBlock 4099 true)
+  expect (decodedDynamic == repeated 4099 "a") "final dynamic block differs"
   let emptyFragment ← take "empty-fragment vector"
     (← process vectorInflater (ByteArray.mk #[0x00]) 0 true)
   expect emptyFragment.isEmpty "empty-fragment vector produced data"
+  -- Truncation can leave all of the plaintext available but the final stored
+  -- block incomplete. The virtual marker must complete only its LEN/NLEN.
+  for truncated in #[ByteArray.empty, oneBlock.extract 0 3, oneBlock.extract 0 6,
+      uncompressed.extract 0 9, finalBlock.extract 0 7, dynamicBlock.extract 0 12,
+      ByteArray.mk #[0x01, 0x00]] do
+    match ← process vectorInflater truncated 4096 true with
+    | .error .corruptData => pure ()
+    | _ => throw (IO.userError "accepted a missing or incomplete sync block")
   vectorInflater.close
 
   let first := repeated 1024 "the first context dictionary "
@@ -71,21 +122,25 @@ def main : IO Unit := do
   let firstPlain ← take "takeover first inflate"
     (← process inflater firstWire first.size.toUInt64)
   expect (firstPlain == first) "first takeover message differs"
+  let emptyWire ← take "takeover empty compress" (← process compressor ByteArray.empty 1)
+  expect (emptyWire == ByteArray.mk #[0x00]) "wrong empty block during takeover"
+  let emptyPlain ← take "takeover empty inflate" (← process inflater emptyWire 0)
+  expect emptyPlain.isEmpty "empty takeover message produced output"
   let secondWire ← take "takeover second compress"
     (← process compressor second (second.size + 1024).toUInt64)
+  expectNeedsDictionary secondWire second.size
   let secondPlain ← take "takeover second inflate"
     (← process inflater secondWire second.size.toUInt64)
   expect (secondPlain == second) "second takeover message differs"
   expect (secondWire.size < firstWire.size + 128)
     "persistent compressor did not reuse its dictionary"
 
-  -- A failed bounded write must not advance the compression dictionary.  The
-  -- peer has only consumed `firstWire`, so retrying the rejected message must
-  -- still decode against exactly that shared state.
+  -- Test both an immediate refusal and exhaustion after consuming input.
   let retryMessage := repeated 257 "a distinct message after a rejected write "
-  match ← process compressor retryMessage 0 with
-  | .error .outputLimit => pure ()
-  | _ => throw (IO.userError "bounded compression unexpectedly succeeded")
+  for limit in #[0, 1] do
+    match ← process compressor retryMessage limit with
+    | .error .outputLimit => pure ()
+    | _ => throw (IO.userError "bounded compression unexpectedly succeeded")
   let retryWire ← take "retry after bounded compression failure"
     (← process compressor retryMessage (retryMessage.size + 1024).toUInt64)
   let retryPlain ← take "inflate retry after bounded compression failure"
@@ -93,15 +148,17 @@ def main : IO Unit := do
   expect (retryPlain == retryMessage)
     "compression failure advanced the context dictionary"
 
-  -- Reset-before is transactional as well: failing the reset attempt cannot
-  -- leave the context half-reset before a subsequent no-context message.
-  match ← process compressor retryMessage 0 true with
-  | .error .outputLimit => pure ()
-  | _ => throw (IO.userError "bounded reset compression unexpectedly succeeded")
+  -- Fail a reset with unrelated data. Then require a back-reference to the
+  -- shared dictionary from before the failure, without resetting either end.
+  for limit in #[0, 1] do
+    match ← process compressor first limit true with
+    | .error .outputLimit => pure ()
+    | _ => throw (IO.userError "bounded reset compression unexpectedly succeeded")
   let resetRetryWire ← take "retry after bounded reset compression failure"
-    (← process compressor retryMessage (retryMessage.size + 1024).toUInt64 true)
+    (← process compressor retryMessage (retryMessage.size + 1024).toUInt64)
+  expectNeedsDictionary resetRetryWire retryMessage.size
   let resetRetryPlain ← take "inflate retry after bounded reset compression failure"
-    (← process inflater resetRetryWire retryMessage.size.toUInt64 true)
+    (← process inflater resetRetryWire retryMessage.size.toUInt64)
   expect (resetRetryPlain == retryMessage)
     "failed reset compression changed the context state"
 

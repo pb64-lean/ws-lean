@@ -13,40 +13,41 @@ open Std.Async
 
 open Ws.Internal (asyncTaskSelector waitTaskWithin)
 
-private def cancelAndRetireTask (task : AsyncTask α) (timeoutMs : Nat) : Async Unit := do
-  IO.cancel task
-  if ← waitTaskWithin task timeoutMs then
-    try discard <| Async.ofAsyncTask task catch _ => pure ()
+private def joinAfterAbort (task : AsyncTask α) : Async α := do
+  unless ← waitTaskWithin task 50 do
+    IO.cancel task
+    unless ← waitTaskWithin task 50 do
+      throw (IO.userError "HTTP/2 tunnel cancellation timed out")
+  Async.ofAsyncTask task
 
 private inductive LifecycleEvent where
-  | tunnelEnded
+  | tunnelEnded (result : Except Http2.Error Unit)
   | abortRequested
 
+private def checkWait (result : Except Http2.Error Unit) : IO Unit := do
+  if let .error error := result then
+    throw (IO.userError s!"HTTP/2 tunnel error {error.code.toNat}: {error.message}")
+
 private def lifecycleOwner (tunnel : Http2.ExtendedConnect.Tunnel)
-    (abortToken : Std.CancellationToken) : Async Unit := do
+    (aborted : Task (Option Unit)) : Async Unit := do
   -- One retained waiter owns observation and removal of the HTTP/2 stream for
   -- the adapter's entire lifetime.  Abort work is also retained here, so the
   -- synchronous ByteStream abort hook never launches detached teardown.
   let waitTask ← Async.toIO tunnel.wait
   let event : LifecycleEvent ← Selectable.one #[
-    Selectable.case (asyncTaskSelector waitTask) fun _ => pure .tunnelEnded,
-    Selectable.case abortToken.selector fun _ => pure .abortRequested
+    Selectable.case (asyncTaskSelector waitTask) fun result => pure (.tunnelEnded result),
+    Selectable.case (asyncTaskSelector (aborted.map (sync := true) Except.ok)) fun
+      | some () => pure .abortRequested
+      -- The caller may drop the stream while retaining only its retirement.
+      | none => return .tunnelEnded (← Async.ofAsyncTask waitTask)
   ]
   match event with
-  | .tunnelEnded =>
-      try discard <| Async.ofAsyncTask waitTask catch _ => pure ()
+  | .tunnelEnded result => checkWait result
   | .abortRequested =>
-      let cancelTask ← Async.toIO tunnel.cancel
-      if ← waitTaskWithin cancelTask 50 then
-        try Async.ofAsyncTask cancelTask catch _ => pure ()
-      else
-        cancelAndRetireTask cancelTask 50
       -- Real tunnel cancellation wakes `wait`.  Faulty implementations still
       -- cannot retain this adapter owner forever.
-      if ← waitTaskWithin waitTask 50 then
-        try discard <| Async.ofAsyncTask waitTask catch _ => pure ()
-      else
-        cancelAndRetireTask waitTask 50
+      try joinAfterAbort (← Async.toIO tunnel.cancel)
+      finally checkWait (← joinAfterAbort waitTask)
 
 private def failure (error : Http2.Error) : Failure :=
   match error.scope with
@@ -70,9 +71,16 @@ private def send (tunnel : Http2.ExtendedConnect.Tunnel) (bytes : ByteArray) :
   | .ok _ => pure (.ok ())
   | .error status => pure (.error (failure status))
 
-private def finishSend (tunnel : Http2.ExtendedConnect.Tunnel) :
-    Async (Except Failure Unit) := do
-  match ← tunnel.closeSend with
+private def finishSend (tunnel : Http2.ExtendedConnect.Tunnel) (aborted : Task (Option Unit)) :
+    FinishIO (Except Failure Unit) := do
+  -- The tunnel owns the asynchronous END_STREAM acknowledgement. Wait on
+  -- this thread, with a direct wake from abort even if the tunnel stalls.
+  let pending ← Async.toIO tunnel.closeSend
+  let settled := Task.map (sync := true) (fun _ => none) pending
+  if (← IO.waitAny [settled, aborted]).isSome && !(← IO.hasFinished pending) then
+    IO.cancel pending
+    return .error Failure.cancelled
+  match ← AsyncTask.block pending with
   | .ok _ => pure (.ok ())
   | .error status => pure (.error (failure status))
 
@@ -81,18 +89,15 @@ sticky and synchronous. A retained lifecycle owner observes `Tunnel.wait`,
 performs the actual RST_STREAM request, and bounds cancellation of a faulty
 tunnel implementation before `ByteStream.retire` joins that exact owner. -/
 def ofTunnel (tunnel : Http2.ExtendedConnect.Tunnel) : IO ByteStream := do
-  let abortToken ← Std.CancellationToken.new
-  let owner ← Async.toIO (lifecycleOwner tunnel abortToken)
+  let abort ← IO.Promise.new
+  let owner ← Async.toIO (lifecycleOwner tunnel abort.result?)
   pure {
     version := .http2
     recvImpl := fun _ => recv tunnel
     sendImpl := send tunnel
-    finishSendImpl := fun _ => finishSend tunnel
-    abortImpl := do
-      discard <| Http2.CancellationToken.cancel abortToken
-        (reason := Std.CancellationReason.cancel)
-    retireImpl := fun _ => do
-      try Async.ofAsyncTask owner catch _ => pure ()
+    finishSendImpl := fun _ => finishSend tunnel abort.result?
+    abortImpl := abort.resolve ()
+    retireImpl := fun _ => Async.ofAsyncTask owner
   }
 
 end Ws.Transport.Http2

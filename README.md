@@ -165,8 +165,8 @@ bazel test //... --lockfile_mode=error
 ```
 
 `MODULE.bazel` selects Lean 4.35.0 from `rules_lean`. Bazel and Lake pin
-[`http2-lean` at `c8d79e6`](https://github.com/pb64-lean/http2-lean/tree/c8d79e622a55e3fdcb30cdd6bff5a264872befb5)
-and [`tls13-lean` at `a7077f0`](https://github.com/pb64-lean/tls13-lean/tree/a7077f0071de8abedc724d968f60d0c770a4b227).
+[`http2-lean` at `5350b5c`](https://github.com/pb64-lean/http2-lean/tree/5350b5c1be849925dad797f0bd4966588a3839ed)
+and [`tls13-lean` at `025ec49`](https://github.com/pb64-lean/tls13-lean/tree/025ec49c68e3a6ef5f1745d3e3e52258b44a54c7).
 With Elan and a C/C++ toolchain installed, Lake builds the Lean library and
 both native UTF-8 tests.
 

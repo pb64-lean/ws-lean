@@ -626,14 +626,21 @@ def pendingTlsTest : IO Unit := do
   finally
     Async.block client.retire
 
-def tlsWriterFailureTest : IO Unit := do
-  -- The writer cannot queue even one alert. Failed admission terminates the
-  -- local TLS state and sets peerClosed without a single read from the peer.
+def tlsWriterFailureTest (closeNotify : Bool) : IO Unit := do
   let (bootstrap, session, leftover) ← tlsSessions { maxBytes := 1 }
   let server ← Transport.Tls.ofServerSession session leftover
+  let expected := if closeNotify then "TLS record writer is closed"
+    else "TLS application write exceeds writer byte bound"
   try
-    try session.closeNotify catch _ => pure ()
-    expect ((← session.writerFailure?).isSome && (← session.peerClosed))
+    -- close_notify now has a reserved slot outside the application budget.
+    -- Close the queue to fail its admission. Test the byte limit separately.
+    if closeNotify then Async.block session.drainWriter
+    let failure? ← try
+        if closeNotify then session.closeNotify else session.send "x".toUTF8
+        pure none
+      catch error => pure (some (toString error))
+    expect (failure? == some expected && (← session.writerFailure?).map toString == failure? &&
+        (← session.peerClosed))
       "failed to trigger local TLS writer failure"
     let .error error ← recvTls server | throw (IO.userError "writer failure became clean EOF")
     expect (error == Transport.Failure.closed "TLS record writer failed")
@@ -643,12 +650,12 @@ def tlsWriterFailureTest : IO Unit := do
     expect ((← recvTls server) matches .error { kind := .cancelled, .. })
       "writer failure masked local cancellation"
   finally
-    let failed ← try
+    let retiredError? ← try
         Async.block server.retire
-        pure false
-      catch _ => pure true
+        pure none
+      catch error => pure (some (toString error))
     Async.block bootstrap.close
-    expect failed "retirement ignored the TLS writer failure"
+    expect (retiredError? == some expected) s!"retirement lost TLS writer failure: {retiredError?}"
 
 def fatalTlsTest : IO Unit := do
   for truncated in [true, false] do
@@ -792,7 +799,8 @@ public def main : IO Unit := do
   secureHttp1Integration .http1Only "[::1]" none
   http1TlsHandoffTest
   pendingTlsTest
-  tlsWriterFailureTest
+  tlsWriterFailureTest (closeNotify := true)
+  tlsWriterFailureTest (closeNotify := false)
   tlsRejectionDrainTest
   connectionFatalTlsTest
   peerFatalTlsTest

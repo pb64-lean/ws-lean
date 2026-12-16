@@ -1,7 +1,9 @@
+module
+
 import Std.Async.TCP
 import Ws.Transport.Http1
 import Ws.Transport.Http2
-import Ws.Transport.Plain
+import all Ws.Transport.Plain
 
 open Std
 open Std.Async
@@ -94,20 +96,36 @@ def cleanHttp2LifecycleTest : IO Unit := Async.block do
 def faultyHttp2LifecycleTest : IO Unit := Async.block do
   let neverWait : IO.Promise Unit ← IO.Promise.new
   let neverCancel : IO.Promise Unit ← IO.Promise.new
+  let closing ← IO.Promise.new
+  let stalled : IO.Promise Unit ← IO.Promise.new
   let cancelCount ← IO.mkRef (0 : Nat)
   let tunnel := tunnelFrom
     (do discard <| Async.ofTask neverWait.result?)
     (do
       cancelCount.modify (· + 1)
       discard <| Async.ofTask neverCancel.result?)
-  let stream ← Transport.Http2.ofTunnel tunnel
-  stream.abort
-  stream.abort
-  let retirement ← Async.toIO stream.retire
-  expect (← waitTaskWithin retirement 400)
-    "faulty HTTP/2 cancel/wait made ByteStream.retire unbounded"
-  try Async.ofAsyncTask retirement catch _ => pure ()
-  expect ((← cancelCount.get) == 1) "sticky HTTP/2 abort invoked tunnel cancellation more than once"
+  let stream ← Transport.Http2.ofTunnel { tunnel with closeSendImpl := do
+    closing.resolve ()
+    discard <| Async.ofTask stalled.result?
+    pure (.ok ()) }
+  let finish ← Async.toIO stream.finishSend
+  try
+    expect (← waitTaskWithin (AsyncTask.ofPurePromise closing) 400) "END_STREAM was not attempted"
+    stream.abort
+    stream.abort
+    expect (← waitTaskWithin finish 400) "HTTP/2 abort did not release the END_STREAM wait"
+    expect ((← Async.ofAsyncTask finish) matches .error { kind := .cancelled, .. })
+      "stalled HTTP/2 finish succeeded after abort"
+    let retirement ← Async.toIO stream.retire
+    expect (← waitTaskWithin retirement 400)
+      "faulty HTTP/2 cancel/wait made ByteStream.retire unbounded"
+    try Async.ofAsyncTask retirement catch _ => pure ()
+    expect ((← cancelCount.get) == 1) "sticky HTTP/2 abort must cancel the tunnel exactly once"
+  finally
+    -- Keep all three promises alive and pending through retirement.
+    stalled.resolve ()
+    neverWait.resolve ()
+    neverCancel.resolve ()
 
 def peerResetPropagationTest : IO Unit := Async.block do
   let reset := Http2.Error.stream 1 .cancel "peer reset the WebSocket tunnel"
@@ -124,7 +142,13 @@ def peerResetPropagationTest : IO Unit := Async.block do
       expect (error.kind == .reset && error.code == some Http2.ErrorCode.cancel.toNat)
         "peer RST_STREAM(CANCEL) was misreported as local cancellation"
   | .ok _ => throw (IO.userError "peer RST_STREAM(CANCEL) was not propagated")
-  stream.retire
+  let .error error ← stream.finishSend
+    | throw (IO.userError "HTTP/2 finish ignored the peer reset")
+  expect (error == Transport.Failure.reset reset.code.toNat reset.message)
+    "HTTP/2 finish lost the peer reset"
+  let failure? ← try stream.retire; pure none catch error => pure (some error)
+  expect (failure?.any fun error => (toString error).contains reset.message)
+    "HTTP/2 retirement lost the peer reset"
 
 def loopback : IO (TCP.Socket.Client × TCP.Socket.Client) := do
   let listener ← TCP.Socket.Server.mk
@@ -166,6 +190,77 @@ def plainFinishIdempotencyTest : IO Unit := do
     takeTransport "first plain finish" (← Async.ofAsyncTask first)
     takeTransport "concurrent idempotent plain finish" (← Async.ofAsyncTask second)
     stream.retire
+    try peer.shutdown catch _ => pure ()
+
+open Transport.Plain in
+def plainAbortBeforeFinishEnqueueTest : IO Unit := Async.block do
+  let state ← Std.Mutex.new ({} : SendState)
+  let requests ← Std.CloseableChannel.new (α := WriteRequest) (some 1)
+  -- Hold the only slot so the elected caller suspends between claim and enqueue.
+  expect (← requests.trySend { operation := .send ByteArray.empty, completion := ← IO.Promise.new })
+    "could not fill the writer channel"
+  let finish := submit awaitReady state requests .finish
+  let elected ← Async.toIO finish
+  let joined ← Async.toIO finish
+  expect (!(← IO.hasFinished elected) && !(← IO.hasFinished joined))
+    "finish callers did not wait for the pending shutdown"
+  abortWriter state requests (AsyncTask.pure ())
+  -- Release the pending sender to retry its enqueue on the closed channel.
+  discard <| requests.tryRecv
+  let .error first ← Async.ofAsyncTask elected
+    | throw (IO.userError "elected finish succeeded after abort")
+  let .error second ← Async.ofAsyncTask joined
+    | throw (IO.userError "joined finish succeeded after abort")
+  let .error retry ← finish
+    | throw (IO.userError "retried finish succeeded after abort")
+  expect (first.kind == .cancelled && second == first && retry == first)
+    "abort before enqueue gave finish callers different failures"
+
+open Transport.Plain in
+def plainAbortDequeuedWriteTest : IO Unit := do
+  let (client, peer) ← loopback
+  let state ← Std.Mutex.new ({} : SendState)
+  let requests ← Std.CloseableChannel.new (some 1)
+  let dequeued ← IO.Promise.new
+  let resume ← IO.Promise.new
+  Async.block do
+    -- Suspend the retained writer after dequeue, before native submission.
+    let writer ← Async.toIO do
+      let some request ← recvReady requests
+        | throw (IO.userError "missing opening write")
+      dequeued.resolve ()
+      discard <| Async.ofTask resume.result?
+      let result ← write client state request.operation
+      completeWrite state request result
+      expect (result matches .error { kind := .cancelled, .. })
+        "resumed writer did not observe abort"
+    let caller ← Async.toIO (submit awaitReady state requests (.send "HTTP/1.1 101\r\n\r\n".toUTF8))
+    discard <| Async.ofTask dequeued.result?
+    abortWriter state requests writer
+    resume.resolve ()
+    expect ((← Async.ofAsyncTask caller) matches .error { kind := .cancelled, .. })
+      "aborted opening write was acknowledged"
+    Async.ofAsyncTask writer
+    retire client state requests writer {}
+    expect (← peer.recv? 64).isNone "aborted opening response reached the peer"
+    try peer.shutdown catch _ => pure ()
+
+def plainFinishFailureTest : IO Unit := do
+  let (client, peer) ← loopback
+  -- The native socket rejects a second shutdown even after the first settled.
+  Async.block client.shutdown
+  let stream ← Transport.Plain.ofSocket client
+  Async.block do
+    let .error first ← stream.finishSend
+      | throw (IO.userError "duplicate native shutdown succeeded")
+    expect (first.kind == .io) "failed shutdown lost the socket error"
+    for _ in [:2] do
+      let .error retry ← stream.finishSend
+        | throw (IO.userError "failed plaintext finish became a success")
+      expect (retry == first) "failed plaintext finish changed on retry"
+      let failure? ← try stream.retire; pure none catch error => pure (some error)
+      expect (failure?.any fun error => first.message.contains (toString error))
+        "retirement lost the original plaintext shutdown error"
     try peer.shutdown catch _ => pure ()
 
 def plainRegistrationKeepsExistingReadTest : IO Unit := do
@@ -225,7 +320,7 @@ def repeatedPlainRetirementTest : IO Unit := do
         s!"clean plaintext retirement retained descriptors: {before} -> {after}"
   | _, _ => pure ()
 
-def main : IO Unit := do
+public def main : IO Unit := do
   byteStreamNormalizationTest
   initialInboundLifecycleTest
   cleanHttp2LifecycleTest
@@ -233,6 +328,9 @@ def main : IO Unit := do
   peerResetPropagationTest
   plainTransportTest
   plainFinishIdempotencyTest
+  plainAbortBeforeFinishEnqueueTest
+  plainAbortDequeuedWriteTest
+  plainFinishFailureTest
   plainRegistrationKeepsExistingReadTest
   repeatedPlainRetirementTest
   IO.println "transport lifecycle tests passed"

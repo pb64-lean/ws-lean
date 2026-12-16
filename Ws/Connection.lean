@@ -81,19 +81,38 @@ structure SendOptions where
 
 private inductive Phase where
   | open
+  /-- The reader owns the failure Close while it publishes the valid prefix
+  and gives the application a bounded opportunity to respond to its data. -/
+  | protocolHandoff
   | closeQueued
   | closeSent
   | terminal
   deriving Inhabited, BEq
 
+private def Phase.admits (phase : Phase) (control : Bool) : Bool :=
+  phase == .open || (phase == .protocolHandoff && !control)
+
 private abbrev SendResult := Except SendError Unit
+
+private structure ProtocolHandoff where
+  stopped : AsyncTask Bool
+  cancel : IO Unit
+
+/-- Stopping a one-shot timer drops its pending tick. Forward both cancellation
+and expiry inline so even a blocked last worker cannot delay timer cleanup. -/
+private def ProtocolHandoff.start (ms : UInt64) : IO ProtocolHandoff := do
+  let timer ← Std.Internal.UV.Timer.mk ms false
+  let tick ← timer.next
+  return {
+    stopped := tick.result?.map (sync := true) fun result => .ok result.isNone
+    cancel := timer.stop }
 
 private structure State where
   phase : Phase := .open
   localClose? : Option Message.Close := none
   peerClose? : Option Message.Close := none
   abortRequested : Bool := false
-  protocolHandoff? : Option (AsyncTask Bool) := none
+  protocolHandoff? : Option ProtocolHandoff := none
   closeTimedOut : Bool := false
   terminalReceiveError? : Option ReceiveError := none
   /-- Signals convey readiness only. Cancellation never consumes an event or permit. -/
@@ -127,13 +146,18 @@ private structure Runtime where
   config : Config
   compression? : Option PerMessageDeflate.Session
   state : Std.Mutex State
+  /-- Set permanently before transport retirement. Only write initiation and
+  the dedicated retirement task contend here, never the Close deadline. -/
+  writeGate : Std.Mutex Bool
   admission : Std.CloseableChannel Unit
   outbound : Std.CloseableChannel WriteRequest
   controlAdmission : Std.CloseableChannel Unit
   control : Std.CloseableChannel WriteRequest
-  closeStarted : IO.Promise Unit
+  /-- Absolute monotonic deadline, fixed by the first Close. -/
+  closeStarted : IO.Promise Nat
   closeFinished : IO.Promise Unit
   closeWritten : IO.Promise (Except SendError Unit)
+  handoffTimer : IO ProtocolHandoff
   abortStarted : IO.Promise Unit
   terminal : IO.Promise Termination
   incoming : Std.CloseableChannel Message.Event
@@ -195,6 +219,10 @@ private def receiveErrorOfTransport (error : Transport.Failure) : ReceiveError :
 
 private def closeChannel (channel : Std.CloseableChannel α) : BaseIO Unit := do
   discard <| channel.close.toBaseIO
+
+/-- A failed cancellation request must still leave the owner free to retire. -/
+private def abortTransport (runtime : Runtime) : IO Unit :=
+  try runtime.stream.abort catch _ => pure ()
 
 private def notifyAdmission (runtime : Runtime) (control : Bool) : BaseIO Unit := do
   let waiters ← runtime.state.atomically do
@@ -330,7 +358,7 @@ private def tryAdmission (runtime : Runtime) (control : Bool) (id : Nat)
       return .cancelled
     let state ← get
     let channel := if control then runtime.controlAdmission else runtime.admission
-    if state.abortRequested || state.phase != .open || (← channel.isClosed) then
+    if state.abortRequested || !state.phase.admits control || (← channel.isClosed) then
       return .closed
     if (← channel.tryRecv).isSome then return .acquired
     let ready ← IO.Promise.new
@@ -395,8 +423,8 @@ private def submitClaimed (runtime : Runtime) (operation : WriteOperation)
     if let some (task, _) := observer? then
       if (← pendingTaskCancelled task) || (← submissionCancelled cancellation?) then
         return .error (cancelledAdmission control)
-    unless operation matches .close _ | .automaticPong _ do
-      if state.phase != .open || state.abortRequested then
+    unless operation matches .automaticPong _ do
+      if !state.phase.admits control || state.abortRequested then
         return .error { kind := .closed, message := "WebSocket close handshake has started" }
     let queue := if control then runtime.control else runtime.outbound
     if state.phase == .terminal || !(← queue.trySend { operation, completion }) then
@@ -408,7 +436,7 @@ private def submitClaimed (runtime : Runtime) (operation : WriteOperation)
     return .ok id
   match registered with
   | .error error =>
-    unless operation matches .close _ do releaseAdmission runtime control
+    releaseAdmission runtime control
     pure (.error error)
   | .ok id =>
     try
@@ -438,54 +466,93 @@ private def submitOpen (runtime : Runtime) (operation : WriteOperation)
             else
               modify fun state => { state with sendWaiters := state.sendWaiters.erase id }
 
+/-- The first reservation fixes the deadline, including any pending Pong and
+echo handoff. Queuing the Close later cannot extend it. -/
+private def armCloseDeadline (runtime : Runtime) : BaseIO Unit := do
+  runtime.closeStarted.resolve ((← IO.monoMsNow) + runtime.config.closeTimeoutMs)
+
 private def signalCloseStarted (runtime : Runtime) : BaseIO Unit := do
-  discard <| runtime.closeStarted.resolve ()
+  armCloseDeadline runtime
   notifySenders runtime
 
 private def signalCloseWritten (runtime : Runtime) (result : Except SendError Unit) : BaseIO Unit := do
   discard <| runtime.closeWritten.resolve result
 
-private def closeResult (runtime : Runtime) (result : Except SendError Unit) :
-    BaseIO (Except SendError Unit) := do
-  let timedOut ← runtime.state.atomically do pure (← get).closeTimedOut
-  if timedOut then
-    pure (.error { kind := .timeout, message := "WebSocket close handshake timed out" })
-  else pure result
+private def closeTimeoutError : SendError :=
+  { kind := .timeout, message := "WebSocket close handshake timed out" }
+
+/-- The writer and the deadline settle the same promise for the initiator
+and every joiner. Forward it inline even if the writer holds the last worker. -/
+private def awaitCloseWritten (runtime : Runtime) : Async SendResult := do
+  let result ← BaseIO.mapTask (t := runtime.closeWritten.result?) (sync := true) fun result => do
+    if ← runtime.state.atomically do pure (← get).closeTimedOut then
+      return .ok (.error closeTimeoutError)
+    return .ok (result.getD (.error {
+      kind := .cancelled, message := "queued Close completion was dropped" }))
+  Async.ofAsyncTask result
+
+private def queueClose (runtime : Runtime) (value : Message.Close) : Async SendResult := do
+  signalCloseStarted runtime
+  let queued ← runtime.state.atomically do
+    let state ← get
+    if state.abortRequested || state.phase == .terminal then return false
+    return ← runtime.control.trySend { operation := .close value, completion := runtime.closeWritten }
+  unless queued do
+    signalCloseWritten runtime (.error { kind := .closed, message := "WebSocket writer is closed" })
+  awaitCloseWritten runtime
+
+private inductive CloseOrigin where
+  | application
+  | reader (publishedData : Bool)
 
 private inductive CloseSubmission where
-  | send
+  | send (handoff? : Option (AsyncTask Bool))
   | awaitQueued
   | alreadySent
+  | cancelled
+
+private def claimClose (runtime : Runtime) (value : Message.Close)
+    (cancellation? : Option Std.CancellationToken) (origin : CloseOrigin) :
+    Std.AtomicT State IO CloseSubmission := do
+  let state ← get
+  if ← submissionCancelled cancellation? then return .cancelled
+  match state.phase, origin with
+  | .open, _ | .protocolHandoff, .reader _ =>
+    if state.abortRequested then return .cancelled
+    if origin matches .reader true then
+      -- Reserve the exact status and register the timer under the abort lock.
+      -- Only the reader can advance this reservation to a queued Close.
+      armCloseDeadline runtime
+      let handoff ← runtime.handoffTimer
+      set { state with
+        phase := .protocolHandoff, localClose? := some value,
+        protocolHandoff? := some handoff }
+      return .send (some handoff.stopped)
+    set { state with phase := .closeQueued, localClose? := some value }
+    return .send none
+  | .protocolHandoff, .application | .closeQueued, _ => return .awaitQueued
+  | .closeSent, _ | .terminal, _ => return .alreadySent
 
 private def submitClose (runtime : Runtime) (value : Message.Close)
-    (cancellation? : Option Std.CancellationToken := none) :
+    (cancellation? : Option Std.CancellationToken := none) (origin := CloseOrigin.application) :
     Async (Except SendError Unit) := do
-  if let some cancellation := cancellation? then
-    if ← cancellation.isCancelled then
-      return .error {
-        kind := .cancelled, message := "WebSocket Close admission was cancelled" }
-  let submission ← runtime.state.atomically do
-    let state ← get
-    if state.phase == .open then
-      set { state with phase := .closeQueued, localClose? := some value }
-      pure CloseSubmission.send
-    else if state.phase == .closeQueued then
-      pure CloseSubmission.awaitQueued
-    else pure CloseSubmission.alreadySent
-  match submission with
+  let claim := claimClose runtime value cancellation? origin
+  match ← runtime.state.atomically (m := IO) claim with
+  | .cancelled => pure (.error {
+      kind := .cancelled, message := "WebSocket Close admission was cancelled" })
   | .alreadySent => pure (.ok ())
-  | .awaitQueued =>
-      match ← Async.ofTask runtime.closeWritten.result? with
-      | some result => closeResult runtime result
-      | none => pure (.error {
-          kind := .cancelled, message := "queued Close completion was dropped" })
-  | .send =>
-    signalCloseStarted runtime
-    closeResult runtime (← submitClaimed runtime (.close value))
-
-private def submitForcedClose (runtime : Runtime) (value : Message.Close) :
-    Async (Except SendError Unit) := do
-  closeResult runtime (← submitClaimed runtime (.close value))
+  | .awaitQueued => awaitCloseWritten runtime
+  | .send handoff? =>
+    if let some handoff := handoff? then
+      let stopped ← Async.ofAsyncTask handoff
+      let queued ← runtime.state.atomically do
+        let state ← get
+        if stopped || state.abortRequested || state.phase != .protocolHandoff then return false
+        set { state with phase := .closeQueued }
+        return true
+      unless queued do
+        return .error { kind := .cancelled, message := "WebSocket Close handoff was aborted" }
+    queueClose runtime value
 
 private def randomMaskKey : IO (Except SendError UInt32) := do
   try
@@ -494,6 +561,28 @@ private def randomMaskKey : IO (Except SendError UInt32) := do
       bytes[2]!.toUInt32 <<< 8 ||| bytes[3]!.toUInt32)
   catch error =>
     pure (.error { kind := .transport, message := s!"WebSocket masking key: {error}" })
+
+private def writesStopped (runtime : Runtime) : BaseIO Bool :=
+  runtime.state.atomically do
+    let state ← get
+    return state.abortRequested || state.phase == .terminal
+
+/-- Serialize the synchronous part of `sendImpl` with retirement. Release the
+gate before awaiting a write that may need retirement to wake it. -/
+private def sendWire (runtime : Runtime) (wire : ByteArray)
+    (beforeGate : BaseIO Unit := pure ()) : Async SendResult := do
+  if wire.isEmpty then return .ok ()
+  let closed : SendResult := .error { kind := .closed, message := "WebSocket writer is closed" }
+  if ← writesStopped runtime then return closed
+  beforeGate
+  let sendTask? ← runtime.writeGate.atomically (m := IO) do
+    if ← get then return none
+    if ← writesStopped runtime then return none
+    return some (← Async.toIO (runtime.stream.sendImpl wire))
+  let some sendTask := sendTask? | return closed
+  match ← Async.ofAsyncTask sendTask with
+  | .ok _ => pure (.ok ())
+  | .error error => pure (.error (sendErrorOfTransport error))
 
 private def sendFrame (runtime : Runtime) (frame : Frame.Frame) :
     Async (Except SendError Unit) := do
@@ -505,9 +594,7 @@ private def sendFrame (runtime : Runtime) (frame : Frame.Frame) :
   let encoded ← match Frame.encode runtime.role maskKey? frame with
     | .ok bytes => pure bytes
     | .error error => return .error (sendErrorOfProtocol error)
-  match ← runtime.stream.send encoded with
-  | .ok _ => pure (.ok ())
-  | .error error => pure (.error (sendErrorOfTransport error))
+  sendWire runtime encoded
 
 private def resolveWrite (request : WriteRequest) (result : Except SendError Unit) :
     BaseIO Unit := do
@@ -528,7 +615,7 @@ private def executeControlWrite (runtime : Runtime) (operation : WriteOperation)
 
 private def markCloseSent (runtime : Runtime) : BaseIO Unit :=
   runtime.state.atomically do
-    modify fun state => { state with phase := .closeSent }
+    modify fun state => if state.abortRequested then state else { state with phase := .closeSent }
 
 private def bestEffortInternalClose (runtime : Runtime) : Async Unit := do
   let value := (Message.Close.create runtime.role (some CloseCode.internalError) "").toOption
@@ -569,9 +656,6 @@ private partial def servicePendingControls (runtime : Runtime) :
     match request.operation with
     | .close _ => markCloseSent runtime
     | _ => pure ()
-  match request.operation with
-  | .close _ => signalCloseWritten runtime result
-  | _ => pure ()
   resolveWrite request result
   match result with
   | .error error => pure (.error error)
@@ -613,8 +697,9 @@ private def sendData (runtime : Runtime) (message : Message.Message) (compress :
           -- to the original message.
           let fragmentBound := runtime.config.fragmentSize *
             runtime.config.limits.maxFragmentsPerMessage
+          -- The compressed representation of an empty message is one byte.
           match ← session.compress message.data
-              (min message.data.size (min fragmentBound
+              (min (max 1 message.data.size) (min fragmentBound
                 runtime.config.limits.maxMessagePayloadBytes)).toUInt64 with
           | .ok payload => pure (payload, true)
           | .error .outputLimit => pure (message.data, false)
@@ -658,9 +743,9 @@ private def sendTextFrames (runtime : Runtime) (wire : ByteArray) : Async DataWr
   | .error error => return .failed error
   | .ok true => return .interruptedByClose
   | .ok false => pure ()
-  match ← runtime.stream.send wire with
+  match ← sendWire runtime wire with
   | .ok () => pure .sent
-  | .error error => pure (.failed (sendErrorOfTransport error))
+  | .error error => pure (.failed error)
 
 private def executeDataWrite (runtime : Runtime) (operation : WriteOperation) : Async DataWriteResult :=
   match operation with
@@ -701,9 +786,6 @@ private partial def writerLoop (runtime : Runtime) : Async WriterResult := do
         match request.operation with
         | .close _ => markCloseSent runtime
         | _ => pure ()
-      match request.operation with
-      | .close _ => signalCloseWritten runtime result
-      | _ => pure ()
       resolveWrite request result
       match result with
       | .error error =>
@@ -717,7 +799,7 @@ private partial def writerLoop (runtime : Runtime) : Async WriterResult := do
       releaseAdmission runtime
       match request.operation with
       | .message .. | .textFrames _ =>
-          let isOpen ← runtime.state.atomically do pure ((← get).phase == .open)
+          let isOpen ← runtime.state.atomically do pure ((← get).phase.admits false)
           if !isOpen then
             resolveWrite request (.error {
               kind := .closed, message := "WebSocket close handshake has started" })
@@ -829,48 +911,29 @@ private def processEvent (runtime : Runtime) (event : Message.Event) :
       let action ← notePeerClose runtime value replyValue
       match action with
       | .reply =>
-        signalCloseStarted runtime
-        match ← submitForcedClose runtime replyValue with
+        match ← queueClose runtime replyValue with
         | .error error => return .error {
             kind := if error.kind == .timeout then .timeout else .transport,
             message := s!"Close response failed: {error.message}" }
         | .ok _ => pure ()
       | .awaitQueued =>
-        match ← Async.ofTask runtime.closeWritten.result? with
-        | some (.ok _) => pure ()
-        | some (.error error) => return .error {
+        match ← awaitCloseWritten runtime with
+        | .ok _ => pure ()
+        | .error error => return .error {
             kind := if error.kind == .timeout then .timeout else .transport,
             message := s!"queued Close failed: {error.message}" }
-        | none => return .error {
-            kind := .cancelled, message := "queued Close completion was dropped" }
       | .none => pure ()
       pure (.ok false)
 
-private def failReader (runtime : Runtime) (error : ReceiveError) : Async ReaderResult := do
+private def failReader (runtime : Runtime) (error : ReceiveError)
+    (publishedData := false) : Async ReaderResult := do
   if let some code := error.closeCode? then
     if let .ok close := Message.Close.create runtime.role (some code) "" then
       -- `submitClose` resolves only after the sole writer has put the Close on
       -- the transport. Failure handling may then abort without dropping the
       -- protocol-mandated best-effort Close frame.
-      discard <| submitClose runtime close
+      discard <| submitClose runtime close (origin := .reader publishedData)
   pure (.failed error)
-
-private def failProtocolAfterPublishedData (runtime : Runtime) (error : Error)
-    (publishedData : Bool) : Async ReaderResult := do
-  if publishedData then
-    -- Preserve wire order across the application boundary as well as the
-    -- parser boundary. Give an already-published message a bounded handoff
-    -- before the failure Close takes ownership of the writer.
-    -- Register under the abort lock so retirement cannot miss a late timer.
-    let handoff? ← runtime.state.atomically do
-      if (← get).abortRequested then return none
-      let handoff ← Async.toIO <|
-        Ws.Internal.waitTaskWithin (AsyncTask.ofPurePromise runtime.closeFinished) 5
-      modify fun state => { state with protocolHandoff? := some handoff }
-      return some handoff
-    let some handoff := handoff? | return .aborted
-    if ← Async.ofAsyncTask handoff then return .aborted
-  failReader runtime (receiveErrorOfProtocol error)
 
 private inductive ReadyDataResult where
   | paused (offset : Nat) (publishedData : Bool)
@@ -903,7 +966,7 @@ private partial def deliverReadyData (runtime : Runtime) (validatedText : Bool)
   else return .paused offset publishedData
 
 private partial def readerLoop (runtime : Runtime) (frameDecoder : Frame.Decoder)
-    (messageDecoder : Message.Decoder) (publishedData : Bool := false) : Async ReaderResult := do
+    (messageDecoder : Message.Decoder) (previousData := false) : Async ReaderResult := do
   match ← runtime.stream.recv? with
   | .error error => pure (.failed (receiveErrorOfTransport error))
   | .ok none =>
@@ -911,16 +974,30 @@ private partial def readerLoop (runtime : Runtime) (frameDecoder : Frame.Decoder
       if peerClose?.isSome then pure .clean else pure .endOfStream
   | .ok (some chunk) =>
       let batch := frameDecoder.feedBatch chunk
+      if let some error := batch.error? then
+        -- Bound the reservation before any automatic Pong can stall. An
+        -- earlier message error in the prefix can still replace this status.
+        -- The separate echo timer starts only after publishing the data.
+        runtime.state.atomically do
+          let state ← get
+          if state.phase == .open && !state.abortRequested then
+            armCloseDeadline runtime
+            set { state with
+              phase := .protocolHandoff
+              localClose? := (Message.Close.create runtime.role error.closeCode?).toOption }
       let frameDecoder := batch.decoder
       let mut decoder := messageDecoder
-      let mut publishedData := publishedData
+      -- A malformed next frame may span several reads without yielding a
+      -- frame. Keep the preceding data eligible for handoff until the decoder
+      -- produces another frame, then use only data published by this batch.
+      let mut publishedData := batch.frames.isEmpty && previousData
       let mut cursor := 0
       while cursor < batch.frames.size do
         match ← deliverReadyData runtime frameDecoder.validateTextPayload decoder
             batch.frames cursor publishedData with
         | .paused next published => cursor := next; publishedData := published
         | .invalid error published =>
-          return ← failProtocolAfterPublishedData runtime error published
+          return ← failReader runtime (receiveErrorOfProtocol error) published
         | .failed error => return ← failReader runtime error
         if h : cursor < batch.frames.size then
           let frame := batch.frames[cursor]
@@ -928,7 +1005,7 @@ private partial def readerLoop (runtime : Runtime) (frameDecoder : Frame.Decoder
           let (next, events) ← match decoder.feed frame with
             | .ok result => pure result
             | .error error =>
-                return ← failProtocolAfterPublishedData runtime error publishedData
+                return ← failReader runtime (receiveErrorOfProtocol error) publishedData
           decoder := next
           for event in events do
             match event with
@@ -974,7 +1051,7 @@ private partial def readerLoop (runtime : Runtime) (frameDecoder : Frame.Decoder
                 discard <| deliver runtime event
                 return .clean
       if let some error := batch.error? then
-        return ← failProtocolAfterPublishedData runtime error publishedData
+        return ← failReader runtime (receiveErrorOfProtocol error) publishedData
       readerLoop runtime frameDecoder decoder publishedData
 
 private def ownedReader (runtime : Runtime) : Async ReaderResult :=
@@ -1040,30 +1117,32 @@ private def rememberReceiveError (runtime : Runtime) (error : ReceiveError) : Ba
       if state.terminalReceiveError?.isSome then state
       else { state with terminalReceiveError? := some error }
 
-private def waitCloseDeadline (runtime : Runtime) : Async Unit := do
-  unless ← Ws.Internal.waitTaskWithin (AsyncTask.ofPurePromise runtime.closeFinished)
-      runtime.config.closeTimeoutMs do
-    let shouldAbort ← runtime.state.atomically do
-      let state ← get
-      if state.phase == .terminal || (← runtime.closeFinished.isResolved) then pure false
-      else
-        set { state with closeTimedOut := true }
-        pure true
-    if shouldAbort then runtime.stream.abort
-
-private def closeDeadlineLoop (runtime : Runtime) : Async Unit := do
-  match ← Async.ofTask runtime.closeStarted.result? with
-  | none => pure ()
-  | some _ => waitCloseDeadline runtime
+/-- A resumed transport callback may occupy the last ordinary worker. Arm the
+timer when Close starts and retire it on a dedicated continuation, without
+holding a thread while the connection is open or the timer is running. -/
+private def startCloseDeadline (runtime : Runtime) : IO (AsyncTask Unit) :=
+  IO.bindTask runtime.closeStarted.result? (prio := .dedicated) fun
+    | none => pure (Task.pure (.ok ()))
+    | some closeBy => do
+      if ← runtime.closeFinished.isResolved then return Task.pure (.ok ())
+      let race ← Ws.Internal.DeadlineRace.start closeBy
+        (pure (AsyncTask.ofPurePromise runtime.closeFinished))
+      IO.mapTask (t := race.ready) (prio := .dedicated) fun _ => do
+        race.timer.stop
+        let shouldAbort ← runtime.state.atomically do
+          let state ← get
+          if state.phase == .terminal || state.abortRequested ||
+              (← runtime.closeFinished.isResolved) then return false
+          set { state with
+            closeTimedOut := true, abortRequested := true
+            terminalReceiveError? := some { kind := .timeout, message := closeTimeoutError.message } }
+          return true
+        if shouldAbort then
+          signalCloseWritten runtime (.error closeTimeoutError)
+          abortTransport runtime
 
 private def signalCloseFinished (runtime : Runtime) : BaseIO Unit := do
   discard <| runtime.closeFinished.resolve ()
-
-private inductive FinishSendResult where
-  | completed (result : Except Transport.Failure Unit)
-  | deadline
-  | abort
-  deriving Repr
 
 private inductive WriterStopResult where
   | completed (result : WriterResult)
@@ -1071,50 +1150,11 @@ private inductive WriterStopResult where
   | abort
 
 private def awaitWriterUntilLifecycle (writer : AsyncTask WriterResult)
-    (deadline abortSignal : AsyncTask Unit) : Async WriterStopResult := do
-  try
-    Selectable.one #[
-      Selectable.case (asyncTaskSelector writer) fun result => pure (.completed result),
-      Selectable.case (asyncTaskSelector deadline) fun _ => pure .deadline,
-      Selectable.case (asyncTaskSelector abortSignal) fun _ => pure .abort
-    ]
-  catch _ => pure (.completed .aborted)
-
-private def finishSendUntilLifecycle (runtime : Runtime) (deadline abortSignal : AsyncTask Unit) :
-    Async FinishSendResult := do
-  let action ← Async.toIO runtime.stream.finishSend
-  let attempted : Except IO.Error FinishSendResult ← try
-      let winner : FinishSendResult ← Selectable.one #[
-        Selectable.case (asyncTaskSelector action) fun result =>
-          pure (FinishSendResult.completed result),
-        Selectable.case (asyncTaskSelector deadline) fun _ =>
-          pure FinishSendResult.deadline,
-        Selectable.case (asyncTaskSelector abortSignal) fun _ =>
-          pure FinishSendResult.abort
-      ]
-      pure (Except.ok winner)
-    catch error => pure (Except.error error)
-  match attempted with
-  | .error error =>
-      runtime.stream.abort
-      IO.cancel action
-      signalCloseFinished runtime
-      try discard <| Async.ofAsyncTask deadline catch _ => pure ()
-      pure (.completed (.error (Transport.Failure.io "finish WebSocket send side" error)))
-  | .ok (.completed result) =>
-      -- Join the exact retained deadline before reading closeTimedOut. If its
-      -- wakeup raced this completion, its state update is now visible.
-      signalCloseFinished runtime
-      try discard <| Async.ofAsyncTask deadline catch _ => pure ()
-      pure (.completed result)
-  | .ok .deadline =>
-      runtime.stream.abort
-      IO.cancel action
-      pure .deadline
-  | .ok .abort =>
-      runtime.stream.abort
-      IO.cancel action
-      pure .abort
+    (deadline abortSignal : AsyncTask Unit) : BaseIO WriterStopResult :=
+  IO.waitAny [
+    Task.map (sync := true) (fun result => .completed (result.toOption.getD .aborted)) writer,
+    Task.map (sync := true) (fun _ => .deadline) deadline,
+    Task.map (sync := true) (fun _ => .abort) abortSignal]
 
 private def finishRuntimeCore (runtime : Runtime) (kind : TerminationKind)
     (detail? : Option String := none) (closeCompression : Bool := true) : IO Termination := do
@@ -1128,18 +1168,25 @@ private def finishRuntimeCore (runtime : Runtime) (kind : TerminationKind)
     if let some compression := runtime.compression? then compression.close
   snapshotTermination runtime kind detail?
 
+/-- Seal the gate before retiring the stream. Even if a faulty callback
+blocks during initiation, the owner's retirement budget still bounds publication. -/
+private def retireRuntime (runtime : Runtime) : IO (AsyncTask Unit) :=
+  EAsync.asTask (prio := .dedicated) do
+    runtime.writeGate.atomically (set true)
+    runtime.stream.retire
+
 private def finishRuntime (runtime : Runtime) : IO (AsyncTask Termination) := do
   let retireBy := (← IO.monoMsNow) + runtime.config.retireTimeoutMs
-  let retirement ← EAsync.asTask (prio := .dedicated) runtime.stream.retire
+  let retirement ← retireRuntime runtime
   monitorRetirement retirement retireBy fun
     | some (.ok ()) => finishRuntimeCore runtime .clean
     | some (.error error) => do
         -- TLS can report a writer failure only after draining close_notify.
-        runtime.stream.abort
+        abortTransport runtime
         finishRuntimeCore runtime .transportError
           (some s!"WebSocket transport retirement: {error}")
     | none => do
-        runtime.stream.abort
+        abortTransport runtime
         -- A native socket write may still be in flight. Bound the Lean owner.
         IO.cancel retirement
         finishRuntimeCore runtime .timeout (some "WebSocket transport retirement timed out")
@@ -1147,32 +1194,35 @@ private def finishRuntime (runtime : Runtime) : IO (AsyncTask Termination) := do
 private def abortRuntime (runtime : Runtime) (reader : AsyncTask ReaderResult)
     (writer : AsyncTask WriterResult) (deadline : AsyncTask Unit)
     (kind : TerminationKind) (detail? : Option String) :
-    Async (AsyncTask Termination) := do
-  let handoff? ← runtime.state.atomically do
-    modifyGet fun state => (state.protocolHandoff?, { state with abortRequested := true })
+    IO (AsyncTask Termination) := do
+  let state ← runtime.state.atomically do
+    modifyGet fun state => (state, { state with abortRequested := true })
+  -- A child awakened by the deadline can beat the timer to the owner.
+  let (kind, detail?) := if state.closeTimedOut then
+      (TerminationKind.timeout, some closeTimeoutError.message)
+    else (kind, detail?)
   -- EOF without WebSocket Close still stops both protocol workers. On
   -- HTTP/1, let TLS retirement flush a reciprocal close_notify. HTTP/2
   -- requires stream cancellation when the tunnel ended prematurely. On
   -- failure the TLS adapter wakes ordinary writers with session.abort,
   -- preserving any local fatal alert for the bounded retirement below.
   let gracefulEof := kind == .endOfStream && runtime.stream.version == .http1
-  unless gracefulEof do runtime.stream.abort
   signalCloseWritten runtime (.error {
     kind := if kind == .timeout then .timeout else .cancelled,
     message := detail?.getD "WebSocket connection was aborted" })
+  -- On timeout the dedicated deadline already owns the abort request.
+  unless gracefulEof || state.closeTimedOut do abortTransport runtime
   closeWriterChannels runtime
   signalCloseFinished runtime
   signalCloseStarted runtime
-  -- Selectable.one unregisters the handoff timer before returning. Join just
-  -- that race outside the lock, even if the bounded reader join later expires.
-  if let some handoff := handoff? then discard <| awaitReady handoff
-  -- Signalling closeFinished only schedules selector cleanup. Join the Close
-  -- deadline before the retirement monitor can publish on timeout.
-  discard <| awaitReady deadline
+  -- The reader resumes under the same bounded join as the writer.
+  if let some handoff := state.protocolHandoff? then handoff.cancel
+  -- Join the Close timer before the retirement monitor can publish on timeout.
+  discard <| IO.wait deadline
   -- Begin adapter retirement before waiting on children. It may wake a native
   -- send/ack waiter that prompt protocol abort alone cannot interrupt.
   let retireBy := (← IO.monoMsNow) + runtime.config.retireTimeoutMs
-  let retirement ← EAsync.asTask (prio := .dedicated) runtime.stream.retire
+  let retirement ← retireRuntime runtime
   IO.cancel reader
   IO.cancel writer
   -- Join the already running tasks under one budget, preserving the original
@@ -1182,24 +1232,51 @@ private def abortRuntime (runtime : Runtime) (reader : AsyncTask ReaderResult)
   monitorRetirement stopped retireBy fun result => do
     match result with
     | none =>
-        if gracefulEof then runtime.stream.abort
+        if gracefulEof then abortTransport runtime
         IO.cancel retirement
-    | some (.error _) => runtime.stream.abort
+    | some (.error _) => abortTransport runtime
     | some (.ok ()) => pure ()
     -- An abandoned child can still be inside zlib. Let it retain the contexts
     -- until the native operation and the child have both finished.
     finishRuntimeCore runtime kind detail?
       (closeCompression := (← IO.hasFinished reader) && (← IO.hasFinished writer))
 
-private def ownerLoop (runtime : Runtime) (reader : AsyncTask ReaderResult)
+/-- Race the transport's dedicated half-close task against the original Close
+deadline and abort. Retain the exact task so cancellation reaches the callback. -/
+private def finishSendUntilLifecycle (runtime : Runtime) (reader : AsyncTask ReaderResult)
     (writer : AsyncTask WriterResult) (deadline abortSignal : AsyncTask Unit) :
-    Async (AsyncTask Termination) := do
-  let first : FirstResult ← Selectable.one #[
-    Selectable.case (asyncTaskSelector reader) fun result => pure (.reader result),
-    Selectable.case (asyncTaskSelector writer) fun result => pure (.writer result),
-    Selectable.case (asyncTaskSelector deadline) fun _ => pure .deadline,
-    Selectable.case (asyncTaskSelector abortSignal) fun _ => pure .abort
-  ]
+    IO (AsyncTask Termination) := do
+  let ready ← IO.Promise.new
+  let action ← Async.toIO runtime.stream.finishSend
+  BaseIO.chainTask action (sync := true) fun _ => ready.resolve ()
+  BaseIO.chainTask deadline (sync := true) fun _ => ready.resolve ()
+  BaseIO.chainTask abortSignal (sync := true) fun _ => ready.resolve ()
+  IO.bindTask ready.result? (prio := .dedicated) fun _ => do
+    -- Join the exact retained timer before reading its timeout flag. A late
+    -- completion cannot win by running ahead of the timer's continuation.
+    let inTime := (← IO.hasFinished action) && (← IO.monoMsNow) < runtime.closeStarted.result!.get
+    signalCloseFinished runtime
+    let deadlineResult ← IO.wait deadline
+    let state ← runtime.state.atomically do pure (← get)
+    let stop := fun kind detail => do
+      IO.cancel action
+      abortRuntime runtime reader writer deadline kind (some detail)
+    if state.closeTimedOut then
+      return ← stop .timeout closeTimeoutError.message
+    if state.abortRequested then
+      return ← stop .aborted "WebSocket connection was aborted"
+    if let .error error := deadlineResult then
+      return ← stop .transportError s!"WebSocket Close deadline: {error}"
+    unless inTime do
+      return ← stop .timeout closeTimeoutError.message
+    match action.get with
+    | .error error => stop .transportError s!"finish WebSocket send side: {error}"
+    | .ok (.error error) => stop .transportError error.message
+    | .ok (.ok ()) => finishRuntime runtime
+
+private def ownerLoop (runtime : Runtime) (reader : AsyncTask ReaderResult)
+    (writer : AsyncTask WriterResult) (deadline abortSignal : AsyncTask Unit)
+    (first : FirstResult) : IO (AsyncTask Termination) := do
   match first with
   | .reader .clean =>
       closeWriterChannels runtime
@@ -1217,51 +1294,31 @@ private def ownerLoop (runtime : Runtime) (reader : AsyncTask ReaderResult)
           return ← abortRuntime runtime reader writer deadline
             .transportError (some error.message)
       | .completed _ => pure ()
-      let finishResult ← finishSendUntilLifecycle runtime deadline abortSignal
-      let state ← runtime.state.atomically do pure (← get)
-      if state.abortRequested || finishResult matches .abort then
-        abortRuntime runtime reader writer deadline .aborted
-          (some "WebSocket connection was aborted")
-      else if state.closeTimedOut || finishResult matches .deadline then
-        abortRuntime runtime reader writer deadline .timeout
-          (some "WebSocket close handshake timed out")
-      else if let .completed (.error error) := finishResult then
-        abortRuntime runtime reader writer deadline .transportError (some error.message)
-      else
-        finishRuntime runtime
+      finishSendUntilLifecycle runtime reader writer deadline abortSignal
   | .reader .endOfStream =>
       let state ← runtime.state.atomically do pure (← get)
       if state.abortRequested then
         abortRuntime runtime reader writer deadline .aborted
           (some "WebSocket connection was aborted")
-      else if state.closeTimedOut then
-        abortRuntime runtime reader writer deadline .timeout
-          (some "WebSocket close handshake timed out")
       else
         abortRuntime runtime reader writer deadline .endOfStream
           (some "transport ended before a Close frame")
   | .reader (.failed error) =>
       let state ← runtime.state.atomically do pure (← get)
-      let preservedError := if state.closeTimedOut then {
-          kind := ReceiveErrorKind.timeout
-          message := "WebSocket close handshake timed out"
-        } else error
-      rememberReceiveError runtime preservedError
+      rememberReceiveError runtime error
       let kind := if state.abortRequested then TerminationKind.aborted
-        else if state.closeTimedOut || error.kind == .timeout then TerminationKind.timeout
+        else if error.kind == .timeout then TerminationKind.timeout
         else if error.kind == .protocol || error.kind == .compression ||
             error.kind == .backpressure then
           TerminationKind.protocolError
         else TerminationKind.transportError
       abortRuntime runtime reader writer deadline kind (some error.message)
   | .reader .aborted =>
-      let timedOut ← runtime.state.atomically do pure (← get).closeTimedOut
-      abortRuntime runtime reader writer deadline
-        (if timedOut then .timeout else .aborted) none
+      abortRuntime runtime reader writer deadline .aborted none
   | .writer (.failed error) =>
       let state ← runtime.state.atomically do pure (← get)
       let kind := if state.abortRequested then TerminationKind.aborted
-        else if state.closeTimedOut || error.kind == .timeout then TerminationKind.timeout
+        else if error.kind == .timeout then TerminationKind.timeout
         else if error.kind == .protocol || error.kind == .compression then
           TerminationKind.protocolError
         else TerminationKind.transportError
@@ -1270,14 +1327,13 @@ private def ownerLoop (runtime : Runtime) (reader : AsyncTask ReaderResult)
       abortRuntime runtime reader writer deadline .aborted (some "WebSocket writer stopped")
   | .writer .aborted => abortRuntime runtime reader writer deadline .aborted none
   | .deadline =>
-      abortRuntime runtime reader writer deadline .timeout
-        (some "WebSocket close handshake timed out")
+      abortRuntime runtime reader writer deadline .timeout (some closeTimeoutError.message)
   | .abort =>
       abortRuntime runtime reader writer deadline .aborted
         (some "WebSocket connection was aborted")
 
-/-- Start protocol ownership over an already-upgraded byte stream. -/
-def start (role : Role) (stream : Transport.ByteStream) (config : Config := {})
+private def startWithHandoffTimer (handoffTimer : IO ProtocolHandoff)
+    (role : Role) (stream : Transport.ByteStream) (config : Config := {})
     (compression? : Option PerMessageDeflate.Parameters := none) :
     IO (Except SendError Connection) := do
   if config.limits.maxFramePayloadBytes == 0 then
@@ -1307,6 +1363,7 @@ def start (role : Role) (stream : Transport.ByteStream) (config : Config := {})
       | .ok session => compressionSession? := some session
       | .error error => return .error (sendErrorOfCompression error)
   let state ← Std.Mutex.new {}
+  let writeGate ← Std.Mutex.new false
   let admission ← Std.CloseableChannel.new (some 1)
   discard <| admission.trySend ()
   let outbound ← Std.CloseableChannel.new (some 1)
@@ -1327,22 +1384,35 @@ def start (role : Role) (stream : Transport.ByteStream) (config : Config := {})
   ]
   let selection : Async NextWrite := Selectable.one selectors
   let runtime : Runtime := {
-    role, stream, config, compression? := compressionSession?, state,
+    role, stream, config, compression? := compressionSession?, state, writeGate,
     admission, outbound, controlAdmission, control, closeStarted, closeFinished, closeWritten,
-    abortStarted, terminal, incoming, selection
+    abortStarted, terminal, incoming, selection, handoffTimer
   }
-  let deadline ← Async.toIO (closeDeadlineLoop runtime)
+  let deadline ← startCloseDeadline runtime
   let abortSignal := AsyncTask.ofPurePromise runtime.abortStarted
   let reader ← Async.toIO (ownedReader runtime)
-  let writer ← Async.toIO (ownedWriter runtime)
-  -- The supervisor hands ownership to the dedicated retirement task.
-  -- Flatten synchronously so public waiters see its exact completion even
-  -- if the adapter has suspended and then blocked the only ordinary worker.
-  let supervisor ← Async.toIO (ownerLoop runtime reader writer deadline abortSignal)
-  let owner := Task.bind supervisor (sync := true) fun
-    | .ok retirement => retirement
-    | .error error => Task.pure (.error error)
+  -- The eager reader may already have queued a Close reply. Start the writer
+  -- on a worker only after its owner can observe the deadline and abort.
+  let startWriter ← IO.Promise.new
+  let writer ← IO.bindTask startWriter.result! (prio := .default) fun _ =>
+    Async.toIO (ownedWriter runtime)
+  -- Signal inline, then run shutdown on a dedicated thread only once a task
+  -- settles. A blocked writer cannot delay the owner or its retirement timer.
+  let first ← IO.Promise.new
+  BaseIO.chainTask reader (sync := true) fun result => first.resolve (result.map FirstResult.reader)
+  BaseIO.chainTask writer (sync := true) fun result => first.resolve (result.map FirstResult.writer)
+  BaseIO.chainTask deadline (sync := true) fun _ => first.resolve (.ok .deadline)
+  BaseIO.chainTask abortSignal (sync := true) fun _ => first.resolve (.ok .abort)
+  let owner ← IO.bindTask first.result! (prio := .dedicated) fun result => do
+    ownerLoop runtime reader writer deadline abortSignal (← IO.ofExcept result)
+  startWriter.resolve ()
   pure (.ok { runtime, deadline, abortSignal, reader, writer, owner })
+
+/-- Start protocol ownership over an already-upgraded byte stream. -/
+def start (role : Role) (stream : Transport.ByteStream) (config : Config := {})
+    (compression? : Option PerMessageDeflate.Parameters := none) :
+    IO (Except SendError Connection) :=
+  startWithHandoffTimer (ProtocolHandoff.start 5) role stream config compression?
 
 private def chooseCompression (connection : Connection) (message : Message.Message)
     (options : SendOptions) : Bool :=
@@ -1535,15 +1605,18 @@ private def closeWithToken (connection : Connection) (code? : Option CloseCode)
   let value ← match Message.Close.create connection.runtime.role code? reason with
     | .ok value => pure value
     | .error error => return .error (sendErrorOfProtocol error)
-  match ← submitClose connection.runtime value cancellation? with
-  | .error error =>
-      if ← IO.hasFinished connection.runtime.terminal.result? then
-        match ← Async.ofTask connection.runtime.terminal.result? with
-        | some termination =>
-            if termination.kind == .clean then pure (.ok termination) else pure (.error error)
-        | none => pure (.error error)
-      else pure (.error error)
-  | .ok _ => pure (.ok (← wait connection))
+  -- Both the bind and the final map must forward completion without a free
+  -- worker. An ordinary Async bind can defer even an already wrapped result.
+  let submitted ← Async.toIO (submitClose connection.runtime value cancellation?)
+  let closing ← AsyncTask.bindIO submitted (sync := true) fun
+    | .ok _ => pure (AsyncTask.map Except.ok connection.owner (sync := true))
+    | .error error => do
+      let terminal := connection.runtime.terminal.result?
+      if ← IO.hasFinished terminal then
+        if let some termination := terminal.get then
+          if termination.kind == .clean then return AsyncTask.pure (.ok termination)
+      return AsyncTask.pure (.error error)
+  Async.ofAsyncTask closing
 
 /-- Start Close with cooperative cancellation before its atomic phase
 transition. After transition, exactly one Close is connection-owned and
@@ -1565,8 +1638,8 @@ def requestAbort (connection : Connection) : IO Unit := do
   -- The transport's prompt abort wakes the reader. The retained owner then
   -- observes that normal task completion and exclusively owns forced child
   -- cancellation, joining, and transport retirement. Cancelling children here
-  -- would skip their catches and could make the owner's selector fail.
-  connection.runtime.stream.abort
+  -- would skip their catches and could make the owner observe a task error.
+  abortTransport connection.runtime
   discard <| connection.runtime.abortStarted.resolve ()
   notifySenders connection.runtime
   notifyReceivers connection.runtime

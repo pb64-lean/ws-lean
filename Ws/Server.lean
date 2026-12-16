@@ -543,7 +543,10 @@ private def rejectionMetadata (rejection : Rejection) : Except Error Http2.Heade
       | .error error => throw (ofWsError error)
     let (value, valueOctets?) := Http2.Header.decodeWireString checked.value
     metadata := metadata.push { name := checked.name, value, valueOctets? }
-  pure metadata
+  -- Apply the same HTTP/2 field rules as the successful response builder.
+  match Http2.ExtendedConnect.encodeResponse { status := rejection.status, headers := metadata } with
+  | .ok _ => pure metadata
+  | .error error => throw (failure .invalidArgument error.message)
 
 private def h2Rejection (rejection : Rejection) : Http2.ExtendedConnect.Decision :=
   match rejectionMetadata rejection with

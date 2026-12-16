@@ -93,13 +93,13 @@ private def claimFinish (state : Std.Mutex FinishState) : IO FinishClaim := do
     | .aborted => pure .aborted
 
 private def awaitFinish (completion : IO.Promise (Except Failure Unit)) :
-    Async (Except Failure Unit) := do
-  match ← Async.ofTask completion.result? with
+    FinishIO (Except Failure Unit) := do
+  match ← FinishIO.awaitPromise? completion with
   | some result => pure result
   | none => pure (.error (Failure.closed "TLS close_notify completion was dropped"))
 
 private def finishSend (state : Std.Mutex FinishState) (requested : IO.Promise Bool)
-    (checkFinish : IO (Except Failure Unit)) : Async (Except Failure Unit) := do
+    (checkFinish : IO (Except Failure Unit)) : FinishIO (Except Failure Unit) := do
   match ← claimFinish state with
   | .waiting completion => awaitFinish completion
   -- A later fatal read or writer failure invalidates a cached success.
@@ -110,9 +110,9 @@ private def finishSend (state : Std.Mutex FinishState) (requested : IO.Promise B
       discard <| requested.resolve true
       awaitFinish completion
 
-private def finishOwner (state : Std.Mutex FinishState) (requested : IO.Promise Bool)
-    (closeNotify : IO Unit) (checkFinish : IO (Except Failure Unit)) : Async Unit := do
-  match ← Async.ofTask requested.result? with
+private def finishOwner (state : Std.Mutex FinishState) (requested : Option Bool)
+    (closeNotify : IO Unit) (checkFinish : IO (Except Failure Unit)) : IO Unit := do
+  match requested with
   | none | some false => pure ()
   | some true =>
       let shouldRun ← state.atomically do
@@ -162,7 +162,7 @@ private def make (socket : TCP.Socket.Client) (initialInbound : ByteArray)
   let pending ← IO.mkRef (if initialInbound.isEmpty then none else some initialInbound)
   let abortToken ← Std.CancellationToken.new
   let finishState ← Std.Mutex.new FinishState.open
-  let finishRequested ← IO.Promise.new
+  let finishRequested ← IO.Promise.new (α := Bool)
   -- Session.closeNotify is best effort and absorbs connectionClosed. A
   -- fatal session also sets localClosed, even when no alert was queued.
   let checkFinish : IO (Except Failure Unit) := do
@@ -170,7 +170,8 @@ private def make (socket : TCP.Socket.Client) (initialInbound : ByteArray)
     unless ← localClosedCleanly do
       return .error (Failure.closed "TLS send side did not close cleanly")
     pure (.ok ())
-  let finishTask ← Async.toIO (finishOwner finishState finishRequested closeNotify checkFinish)
+  let finishTask ← IO.mapTask (t := finishRequested.result?) (prio := .dedicated) fun requested =>
+    finishOwner finishState requested closeNotify checkFinish
   let stop : IO Unit := do
     discard <| Http2.CancellationToken.cancel abortToken
     pending.set none

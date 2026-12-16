@@ -183,6 +183,48 @@ private def queuedAttemptTest : IO Unit := do
     "releasing the attempt lease did not wake the next caller"
   AsyncTask.block third
 
+private inductive RetirementFailure where
+  | reset
+  | waiter
+  | parent
+  | resetAndParent
+
+private def http2RetirementTest : IO Unit := Async.block do
+  for failed in [RetirementFailure.reset, .waiter, .parent, .resetAndParent] do
+    let finished ← IO.Promise.new
+    let waited ← IO.mkRef false
+    let parentClosed ← IO.mkRef false
+    let reason := match failed with
+      | .reset | .resetAndParent => "peer reset after END_STREAM"
+      | .waiter => "tunnel waiter failed"
+      | .parent => "parent close failed"
+    let tunnel : Http2.ExtendedConnect.Tunnel := {
+      sendBytesImpl := fun _ => pure (.ok ())
+      recvBytesImpl := pure (.ok (some (ByteArray.mk #[0x88, 0])))
+      closeSendImpl := do
+        finished.resolve ()
+        pure (.ok ())
+      cancelImpl := pure ()
+      waitImpl := do
+        discard <| Async.ofTask finished.result?
+        waited.set true
+        match failed with
+        | .reset | .resetAndParent => pure (.error (Http2.Error.stream 1 .cancel reason))
+        | .waiter => throw (IO.userError reason)
+        | .parent => pure (.ok ())
+    }
+    let stream := Client.ownHttp2Connection (← Transport.Http2.ofTunnel tunnel) do
+      expect (← waited.get) "HTTP/2 client closed the parent before tunnel settlement"
+      parentClosed.set true
+      if failed matches .parent | .resetAndParent then throw (IO.userError "parent close failed")
+    let .ok connection ← Connection.start .client stream
+      | throw (IO.userError "could not start HTTP/2 retirement test")
+    let termination ← Connection.wait connection
+    expect (← finished.isResolved) "HTTP/2 closeSend did not succeed"
+    expect (← parentClosed.get) "HTTP/2 tunnel failure leaked the parent"
+    expect (termination.kind == .transportError && termination.detail?.any (·.contains reason))
+      s!"lost retirement failure after successful closeSend: {reason}"
+
 public def main : IO Unit := do
   cancellationPreflightTests
   invalidConfigTests
@@ -191,4 +233,5 @@ public def main : IO Unit := do
   interruptedUpgradeTest
   expiredOpeningTest
   queuedAttemptTest
+  http2RetirementTest
   IO.println "client opening tests passed"

@@ -22,6 +22,8 @@ typedef int ws_status;
 
 #define WS_STATUS_OK 0
 
+static const uint8_t ws_sync_marker[] = {0x00, 0x00, 0xff, 0xff};
+
 static ws_status ws_status_error(enum ws_deflate_error error) {
   return (int)error + 1;
 }
@@ -163,6 +165,14 @@ static ws_status ws_output_reserve(ws_output *output) {
   return WS_STATUS_OK;
 }
 
+static ws_status ws_output_push(ws_output *output, uint8_t byte) {
+  ws_status reserved = ws_output_reserve(output);
+  if (reserved == WS_STATUS_OK) {
+    output->data[output->length++] = byte;
+  }
+  return reserved;
+}
+
 static ws_status ws_prepare_output(ws_output *output, z_stream *stream) {
   if (output->length == output->capacity) {
     ws_status reserve = ws_output_reserve(output);
@@ -215,11 +225,13 @@ static ws_status ws_deflate_message(ws_deflate_context *context,
     return ws_status_error(WS_DEFLATE_BACKEND);
   }
 
-  size_t public_limit = max_output > SIZE_MAX ? SIZE_MAX : (size_t)max_output;
-  if (public_limit > SIZE_MAX - 4) {
-    output->hard_limit = SIZE_MAX;
-  } else {
-    output->hard_limit = public_limit + 4;
+  output->hard_limit = max_output > SIZE_MAX ? SIZE_MAX : (size_t)max_output;
+
+  if (input_length == 0) {
+    /* Every message starts byte-aligned. Emit an empty stored block minus
+       LEN/NLEN directly: consecutive Z_SYNC_FLUSH calls with no new data
+       return Z_BUF_ERROR, and this block leaves the dictionary unchanged. */
+    return ws_output_push(output, 0x00);
   }
 
   size_t remaining = input_length;
@@ -230,7 +242,7 @@ static ws_status ws_deflate_message(ws_deflate_context *context,
     stream->avail_in = chunk;
     while (stream->avail_in != 0) {
       ws_status prepared = ws_prepare_output(output, stream);
-      if (stream->avail_out == 0) {
+      if (prepared != WS_STATUS_OK) {
         return prepared;
       }
       uInt offered = stream->avail_out;
@@ -244,15 +256,17 @@ static ws_status ws_deflate_message(ws_deflate_context *context,
     remaining -= chunk;
   }
 
+  /* Drain all whole bytes before starting the sync marker. A Z_SYNC_FLUSH
+     straddling an allocation boundary can emit a second empty block. */
   stream->next_in = Z_NULL;
   stream->avail_in = 0;
   for (;;) {
     ws_status prepared = ws_prepare_output(output, stream);
-    if (stream->avail_out == 0) {
+    if (prepared != WS_STATUS_OK) {
       return prepared;
     }
     uInt offered = stream->avail_out;
-    int result = deflate(stream, Z_SYNC_FLUSH);
+    int result = deflate(stream, Z_BLOCK);
     ws_commit_output(output, stream, offered);
     if (result != Z_OK) {
       return ws_status_error(WS_DEFLATE_BACKEND);
@@ -262,15 +276,26 @@ static ws_status ws_deflate_message(ws_deflate_context *context,
     }
   }
 
-  static const uint8_t marker[4] = {0x00, 0x00, 0xff, 0xff};
-  if (output->length < sizeof(marker) ||
-      memcmp(output->data + output->length - sizeof(marker), marker,
-             sizeof(marker)) != 0) {
+  /* At most seven buffered bits plus the three-bit stored block header,
+     padding, four bytes of LEN/NLEN, and one spare byte for zlib. */
+  uint8_t tail[2 + sizeof(ws_sync_marker) + 1];
+  stream->next_out = tail;
+  stream->avail_out = sizeof(tail);
+  int result = deflate(stream, Z_SYNC_FLUSH);
+  size_t length = sizeof(tail) - stream->avail_out;
+  stream->next_out = Z_NULL;
+  stream->avail_out = 0;
+  if (result != Z_OK || length == sizeof(tail) ||
+      length <= sizeof(ws_sync_marker) ||
+      memcmp(tail + length - sizeof(ws_sync_marker), ws_sync_marker,
+             sizeof(ws_sync_marker)) != 0) {
     return ws_status_error(WS_DEFLATE_BACKEND);
   }
-  output->length -= sizeof(marker);
-  if ((uint64_t)output->length > max_output) {
-    return ws_status_error(WS_DEFLATE_OUTPUT_LIMIT);
+  for (size_t i = 0; i < length - sizeof(ws_sync_marker); ++i) {
+    ws_status appended = ws_output_push(output, tail[i]);
+    if (appended != WS_STATUS_OK) {
+      return appended;
+    }
   }
   return WS_STATUS_OK;
 }
@@ -286,23 +311,18 @@ static ws_status ws_inflate_chunk(z_stream *stream, const uint8_t *input,
     stream->avail_in = chunk;
     do {
       ws_status prepared = ws_prepare_output(output, stream);
-      if (stream->avail_out == 0) {
+      if (prepared != WS_STATUS_OK) {
         return prepared;
       }
       uInt offered = stream->avail_out;
-      uInt input_before = stream->avail_in;
       int result = inflate(stream, flush);
       ws_commit_output(output, stream, offered);
       if ((uint64_t)output->length > max_output) {
         return ws_status_error(WS_DEFLATE_OUTPUT_LIMIT);
       }
       if (result == Z_STREAM_END) {
-        /* RFC 7692 also permits a BFINAL=1 stream followed by the required
-           non-final empty block. Start a fresh raw stream at the unconsumed
-           suffix; a final stream cannot carry takeover state forward. */
-        if (stream->avail_in == input_before) {
-          return ws_status_error(WS_DEFLATE_CORRUPT_DATA);
-        }
+        /* After output growth, zlib can finish a final block entirely from
+           buffered bits. Resume at the next byte with the dictionary intact. */
         Bytef *remaining_input = stream->next_in;
         uInt remaining_input_size = stream->avail_in;
         ws_status restarted = ws_inflate_restart(stream);
@@ -358,13 +378,30 @@ static ws_status ws_inflate_message(ws_deflate_context *context,
     return result;
   }
 
-  static const uint8_t marker[4] = {0x00, 0x00, 0xff, 0xff};
-  result = ws_inflate_chunk(stream, marker, sizeof(marker), Z_SYNC_FLUSH,
-                            output, max_output);
+  /* RFC 7692 removes exactly the LEN/NLEN of an empty stored block. Require
+     its byte-aligned header before supplying those bytes, so the marker can
+     never finish a truncated data block. */
+  if (inflateSyncPoint(stream) != 1) {
+    return ws_status_error(WS_DEFLATE_CORRUPT_DATA);
+  }
+  result = ws_inflate_chunk(stream, ws_sync_marker, sizeof(ws_sync_marker),
+                            Z_BLOCK, output, max_output);
   if (result != WS_STATUS_OK) {
     return result;
   }
-  return WS_STATUS_OK;
+  /* Z_BLOCK stops at the block boundary (128), before Z_STREAM_END.
+     Allow BFINAL (64) but no unused bits or bytes. */
+  if (stream->avail_in != 0) {
+    return ws_status_error(WS_DEFLATE_CORRUPT_DATA);
+  }
+  switch (stream->data_type) {
+    case 128:
+      return WS_STATUS_OK;
+    case 128 | 64:
+      return ws_inflate_restart(stream);
+    default:
+      return ws_status_error(WS_DEFLATE_CORRUPT_DATA);
+  }
 }
 
 LEAN_EXPORT lean_obj_res ws_deflate_create(uint8_t compress,

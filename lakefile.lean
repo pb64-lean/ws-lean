@@ -11,11 +11,11 @@ package «ws-lean» where
 
 require «http2-lean» from git
   "https://github.com/pb64-lean/http2-lean.git" @
-  "c8d79e622a55e3fdcb30cdd6bff5a264872befb5"
+  "5350b5c1be849925dad797f0bd4966588a3839ed"
 
 require «tls13-lean» from git
   "https://github.com/pb64-lean/tls13-lean.git" @
-  "a7077f0071de8abedc724d968f60d0c770a4b227"
+  "025ec49c68e3a6ef5f1745d3e3e52258b44a54c7"
 
 target wsNative pkg : System.FilePath := do
   let nativeDir := pkg.dir / "native"

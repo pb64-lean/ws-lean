@@ -126,6 +126,7 @@ def cleanPairTest : IO Unit := Async.block do
   let serverTermination ← Connection.wait server
   expect (clientTermination.kind == .clean && serverTermination.kind == .clean)
     "close handshake was not clean"
+  expect (← client.runtime.writeGate.atomically get) "clean retirement left the write gate open"
   match ← Connection.sendText client "late" with
   | .error error => expect (error.kind == .closed) "send-after-close returned wrong error"
   | .ok _ => throw (IO.userError "send-after-close succeeded")
@@ -167,6 +168,101 @@ def shutdownFailureTest : IO Unit := Async.block do
       "shutdown failure hid the buffered Close"
     expect ((← Connection.receive client) matches .error { kind := .transport, .. })
       "shutdown failure was reported as EOF"
+
+-- A separately composed Async helper must not silently move its post-wait
+-- continuation onto the ordinary worker pool.
+#check_failure (inferInstance : MonadLiftT Async Transport.FinishIO)
+
+private def blockingFinishSend (yieldFirst : Bool)
+    (waiting resume started release : IO.Promise Unit) :
+    Transport.FinishIO (Except Transport.Failure Unit) := do
+  if yieldFirst then
+    waiting.resolve ()
+    discard <| Transport.FinishIO.awaitPromise? resume
+  started.resolve ()
+  -- Keep blocking until both Close and an independent worker task finish.
+  while !(← release.isResolved) do IO.sleep 1
+  pure (.ok ())
+
+def blockingFinishSendTest (yieldFirst : Bool) : IO Unit := do
+  let transport ← link
+  let waiting ← IO.Promise.new
+  let resume ← IO.Promise.new
+  let started ← IO.Promise.new
+  let release ← IO.Promise.new
+  let retired ← IO.Promise.new
+  let stream := { transport.client with
+    finishSendImpl := fun _ => blockingFinishSend yieldFirst waiting resume started release
+    retireImpl := fun _ => retired.resolve () }
+  let client ← takeStart "blocking finishSend"
+    (← Connection.start .client stream { closeTimeoutMs := 50 })
+  let wire := (Frame.encode .server none { opcode := .close }).toOption.get!
+  let start ← IO.monoMsNow
+  try
+    let closing ← Async.toIO (Connection.close client)
+    expect ((← Async.block transport.server.recv?) matches .ok (some _))
+      "application Close was not written"
+    expect (← Async.block (transport.server.send wire)).isOk "failed to send peer Close"
+    -- Use the test thread for the watchdog so even a blocked worker can fail
+    -- the test without preventing release of the transport callback.
+    if yieldFirst then
+      while !(← waiting.isResolved) && (← IO.monoMsNow) - start < 1000 do IO.sleep 1
+      expect ((← waiting.isResolved) && !(← started.isResolved)) "finishSend skipped its wait"
+      resume.resolve ()
+    while !(← started.isResolved) && (← IO.monoMsNow) - start < 1000 do IO.sleep 1
+    expect (← started.isResolved) "Close did not reach finishSend"
+    let worker ← IO.asTask (pure ())
+    if yieldFirst then
+      -- Once the independent task has run, deliberately occupy the sole
+      -- worker. Forwarding the owner's timeout must still finish Close.
+      let busy ← IO.Promise.new
+      BaseIO.chainTask worker fun _ => do
+        busy.resolve ()
+        while !(← release.isResolved) do IO.sleep 1
+      while !(← busy.isResolved) && (← IO.monoMsNow) - start < 1000 do IO.sleep 1
+      expect ((← busy.isResolved) && !(← IO.hasFinished closing))
+        "expected a busy ordinary worker before the Close deadline"
+    while (!(← IO.hasFinished closing) || !(← IO.hasFinished worker)) &&
+        (← IO.monoMsNow) - start < 1000 do IO.sleep 1
+    expect (← IO.hasFinished closing) "blocking finishSend defeated the public Close deadline"
+    expect (← IO.hasFinished worker) "blocking finishSend starved the ordinary worker"
+    let .ok result ← AsyncTask.block closing
+      | throw (IO.userError "application Close did not return a termination")
+    expect (result.kind == .timeout && (← retired.isResolved) && (← IO.monoMsNow) - start ≥ 45)
+      "Close must time out and retire while finishSend is still blocked"
+  finally
+    resume.resolve ()
+    release.resolve ()
+
+def cancelledCloseAdmissionTest : IO Unit := do
+  let transport ← link
+  let client ← takeStart "Close cancellation" (← Connection.start .client transport.client)
+  let token ← Std.CancellationToken.new
+  let contended ← IO.Promise.new
+  let state := client.runtime.state
+  let .ok value := Message.Close.create .client (some .normalClosure)
+    | throw (IO.userError "invalid Close fixture")
+  let claim := Connection.claimClose client.runtime value (some token) .application
+  let closing ← state.atomically (m := IO) do
+    let task ← IO.asTask (prio := .dedicated) do
+      -- Attempt the actual transition with a live token. The same claim
+      -- must check it again when the lock becomes available.
+      let live := !(← token.isCancelled)
+      let blocked := (← state.tryAtomically claim).isNone
+      contended.resolve (live && blocked)
+      state.atomically claim
+    expect (← IO.wait contended.result!) "Close did not contend for the phase lock"
+    token.cancel
+    return task
+  expect ((← AsyncTask.block closing) matches .cancelled)
+    "Close committed despite cancellation during admission"
+  expect ((← Async.block (Connection.closeWithCancellation client token)) matches
+      .error { kind := .cancelled, .. }) "cancelled Close reported success"
+  expect (!(← client.runtime.closeStarted.isResolved) && (← transport.clientWire.get).isEmpty)
+    "cancelled Close started the deadline or wrote a frame"
+  takeSend "send after cancelled Close" (← Async.block (Connection.sendText client "still open"))
+  Connection.requestAbort client
+  discard <| Async.block (Connection.wait client)
 
 def blockingRetirementTimeoutTest (yieldFirst : Bool) : IO Unit := do
   for receivedClose in [true, false] do
@@ -259,15 +355,18 @@ def compressionTest : IO Unit := Async.block do
   let server ← takeStart "compressed server"
     (← Connection.start .server transport.server config (some parameters))
   let payload := String.join (List.replicate 1024 "compressible payload ")
-  takeSend "compressed send" (← Connection.sendText client payload)
-  match ← takeReceive "compressed receive" (← Connection.receive server) with
-  | some (.message message) =>
-      expect (message.kind == .text && message.data == payload.toUTF8 && !message.compressed)
-        "compressed message did not roundtrip"
-  | _ => throw (IO.userError "compressed message was not delivered")
+  for text in #[payload, "", payload] do
+    takeSend "compressed send" (← Connection.sendText client text)
+    match ← takeReceive "compressed receive" (← Connection.receive server) with
+    | some (.message message) =>
+        expect (message.kind == .text && message.data == text.toUTF8 && !message.compressed)
+          "compressed message did not roundtrip"
+    | _ => throw (IO.userError "compressed message was not delivered")
   let wire ← transport.clientWire.get
-  expect (!wire.isEmpty && (wire[0]![0]! &&& 0x40) != 0)
-    "compressed message did not set RSV1"
+  expect (wire.size == 3 && wire.all fun frame => (frame[0]! &&& 0x40) != 0)
+    "expected three compressed messages with RSV1 set"
+  expect ((wire[1]![1]! &&& 0x7f) == 1)
+    "the compressed empty message must carry one byte"
   discard <| Connection.close client
   discard <| Connection.wait server
 
@@ -327,6 +426,21 @@ def expectFailureClose (capture : IO.Ref (Array ByteArray)) (code : Nat)
       frames[0]!.payload == expected)
     s!"{label}: wrong failure Close"
 
+def truncatedCompressionTest : IO Unit := Async.block do
+  -- The second frame contains all of "Hello" but lacks its sync block header.
+  for wire in #[ByteArray.mk #[0xc1, 0],
+      ByteArray.mk #[0xc1, 6, 0xf2, 0x48, 0xcd, 0xc9, 0xc9, 0x07]] do
+    let transport ← link
+    expect (← transport.server.send wire).isOk "failed to stage compressed input"
+    let client ← takeStart "truncated compression client"
+      (← Connection.start .client transport.client {} (some {}))
+    let .error error ← Connection.receive client
+      | throw (IO.userError "published a truncated compressed message")
+    expect (error.kind == .compression) "wrong truncated compression error"
+    expect ((← Connection.wait client).kind == .protocolError)
+      "truncated compression did not end the connection"
+    expectFailureClose transport.clientWire 1002 "truncated compression"
+
 def validPrefixBeforeProtocolFailureTest : IO Unit := Async.block do
   let inbound ← Std.CloseableChannel.new (some 2)
   let outbound ← Std.CloseableChannel.new (some 8)
@@ -351,20 +465,57 @@ def validPrefixBeforeProtocolFailureTest : IO Unit := Async.block do
     "a malformed suffix did not terminate as a protocol failure"
   expectFailureClose capture 1002 "valid-prefix failure"
 
-def abortDuringProtocolHandoffTest : IO Unit := do
-  let transport ← link
-  -- An unexpected continuation after a complete text frame ("a") fails in
-  -- the same reader iteration, arming the handoff before start returns.
+private def manualHandoff (gate : IO.Promise Bool) : IO Connection.ProtocolHandoff :=
+  pure { stopped := AsyncTask.ofPurePromise gate, cancel := gate.resolve true }
+
+def echoBeforeProtocolFailureTest : IO Unit := Async.block do
+  -- Autobahn 3.4, 4.1.5 and 4.2.5 send a valid message, a bad header, then Ping.
+  let text : Frame.Frame := { opcode := .text, payload := "Hello, world!".toUTF8 }
+  let valid := (Frame.encode .client (some 0x12345678) text).toOption.get!
+  let ping := (Frame.encode .client (some 0xabcdef01) { opcode := .ping }).toOption.get!
+  let echo := (Frame.encode .server none text).toOption.get!
+  for first in #[0xc1, 0x87, 0x8f] do
+    let suffix := (valid.set! 0 first).append ping
+    let wire := valid.append suffix
+    for chunks in #[#[wire], #[valid, suffix], wire.data.map (fun b => ByteArray.mk #[b])] do
+      let label := s!"header {first}, {chunks.size} reads"
+      let inbound ← Std.CloseableChannel.new none
+      for chunk in chunks do discard <| inbound.trySend chunk
+      let capture ← IO.mkRef #[]
+      let transport := stream inbound (← Std.CloseableChannel.new none) capture
+      -- Let the reader reach the error before the application runs. Hold the
+      -- handoff open until the echo completes, independent of scheduler speed.
+      let gate ← IO.Promise.new
+      let server ← takeStart label (← Connection.startWithHandoffTimer (manualHandoff gate)
+        .server { transport with recvImpl := fun _ => do pure (.ok (← inbound.tryRecv)) })
+      try
+        let some (.message message) ← takeReceive label (← Connection.receive server)
+          | throw (IO.userError s!"{label}: missing valid prefix")
+        takeSend label (← Connection.send server message)
+      finally
+        gate.resolve false
+      expect ((← Connection.wait server).kind == .protocolError) s!"{label}: expected failure"
+      expect ((← capture.get) == #[echo, ByteArray.mk #[0x88, 2, 0x03, 0xea]])
+        s!"{label}: expected just the echo then Close 1002"
+
+def gatedProtocolHandoff (transport : Link) (timer : IO Connection.ProtocolHandoff) :
+    IO (Connection.Connection × AsyncTask Bool) := do
   let wire := ByteArray.mk #[0x81, 1, 0x61, 0x80, 0]
   let stream := { transport.client with recvImpl := fun _ => pure (.ok (some wire)) }
   let client ← takeStart "protocol handoff"
-    (← Connection.start .client stream { retireTimeoutMs := 1 })
-  expect ((← Connection.tryReceiveBufferedEvent client) matches some (.message _))
+    (← Connection.startWithHandoffTimer timer .client stream { retireTimeoutMs := 1 })
+  let some (.message message) ← Connection.tryReceiveBufferedEvent client
+    | throw (IO.userError "protocol handoff dropped the valid prefix")
+  expect (message.kind == .text && message.data == "a".toUTF8)
     "protocol handoff did not publish the valid prefix"
   let some handoff ← client.runtime.state.atomically do pure (← get).protocolHandoff?
     | throw (IO.userError "missing protocol handoff")
-  expect (!(← IO.hasFinished handoff)) "protocol handoff ended before abort"
-  -- Observe the exact selector at publication, before a late tick can hide a leak.
+  expect (!(← IO.hasFinished handoff.stopped)) "protocol handoff ended before the gate opened"
+  return (client, handoff.stopped)
+
+def abortDuringProtocolHandoffTest : IO Unit := do
+  let (client, handoff) ← gatedProtocolHandoff (← link) (Connection.ProtocolHandoff.start 10000)
+  -- Observe the real timer at publication, before a late tick can hide a leak.
   let stopped ← IO.Promise.new
   BaseIO.chainTask client.runtime.terminal.result? (sync := true) fun _ => do
     stopped.resolve (← IO.hasFinished handoff)
@@ -374,26 +525,322 @@ def abortDuringProtocolHandoffTest : IO Unit := do
   expect (← IO.wait stopped.result!) "termination left the protocol handoff timer armed"
   expect (← AsyncTask.block handoff) "the handoff timer expired instead of being cancelled"
 
+def closeDuringProtocolHandoffTest : IO Unit := do
+  let transport ← link
+  let gate ← IO.Promise.new
+  let (client, handoff) ← gatedProtocolHandoff transport (manualHandoff gate)
+  expect (← client.runtime.closeStarted.isResolved) "unbounded protocol handoff"
+  let closing ← Async.toIO (Connection.close client)
+  expect (!(← IO.hasFinished closing) && !(← client.runtime.closeWritten.isResolved))
+    "application Close preempted the reader during handoff"
+  gate.resolve false
+  expect (!(← AsyncTask.block handoff)) "the handoff did not expire at the gate"
+  let .ok result ← AsyncTask.block closing
+    | throw (IO.userError "application Close failed to join the reserved Close")
+  expect (result.kind == .protocolError && result.localClose?.bind (·.code?) == some .protocolError)
+    "application Close replaced the protocol error status"
+  expectFailureClose transport.clientWire 1002 "Close during protocol handoff"
+
+def closeDuringAutomaticPongTest (stall : Bool) (throwOnAbort := false) : IO Unit := Async.block do
+  let transport ← link
+  let release ← IO.Promise.new
+  let aborted ← IO.Promise.new
+  let retired ← IO.Promise.new
+  let stream := { transport.client with
+    abortImpl := do
+      aborted.resolve ()
+      if throwOnAbort then throw (IO.userError "test abort failed")
+      transport.client.abort
+    retireImpl := fun _ => retired.resolve ()
+    sendImpl := fun bytes => do
+      transport.clientWire.modify (·.push bytes)
+      if bytes[0]! == 0x8a then discard <| Async.ofTask release.result?
+      pure (.ok ()) }
+  let config : Connection.Config := if stall then { closeTimeoutMs := 100, retireTimeoutMs := 20 }
+    else {}
+  let client ← takeStart "held Pong" (← Connection.start .client stream config)
+  let wire := ByteArray.mk #[0x81, 0x01, 0x61, 0x89, 0x00, 0x83, 0x00]
+  let start ← IO.monoMsNow
+  expect (← transport.server.send wire).isOk "failed to send text, Ping and reserved opcode"
+  try
+    expect (← awaitWriteCount transport.clientWire 1 500) "automatic Pong was not attempted"
+    let .ok (some (.message message)) ← Connection.receive client
+      | throw (IO.userError "missing text before the Ping")
+    expect (message.kind == .text && message.data == "a".toUTF8) "wrong text before the Ping"
+    let closing ← Async.toIO (Connection.close client)
+    if stall then
+      -- Keep Pong pending even through abort. Neither the caller nor the
+      -- connection owner may depend on its completion to observe the timeout.
+      expect (← Internal.waitTaskWithin closing 400) "Close hung behind automatic Pong"
+      expect ((← Async.ofAsyncTask closing) matches .error { kind := .timeout, .. })
+        "unwritten Close did not report a timeout"
+      expect ((← client.runtime.closeWritten.isResolved) &&
+          (client.runtime.closeWritten.result?.get matches some (.error { kind := .timeout, .. })))
+        "Close write waiter did not receive the timeout"
+      expect (← Internal.waitTaskWithin client.owner 400) "held Pong prevented retirement"
+      expect ((← aborted.isResolved) && (← retired.isResolved) && (← IO.hasFinished client.deadline)
+          && client.deadline.get.isOk && (← client.runtime.terminal.isResolved)
+          && (← IO.monoMsNow) - start ≥ config.closeTimeoutMs)
+        "held Pong did not complete the deadline, abort and retirement"
+      let result ← Connection.wait client
+      expect (result.kind == .timeout && result.localClose?.bind (·.code?) == some .protocolError)
+        "timed-out reservation lost Close 1002"
+      expect ((← transport.clientWire.get).size == 1) "Close overtook a stalled Pong"
+      return
+    release.resolve ()
+    let .ok result ← Async.ofAsyncTask closing
+      | throw (IO.userError "application Close failed to join the protocol Close")
+    expect (result.kind == .protocolError && result.localClose?.bind (·.code?) == some .protocolError)
+      "application Close replaced the known protocol error during Pong"
+  finally
+    release.resolve ()
+  let writes ← transport.clientWire.get
+  expect (writes.size == 2 && writes[0]![0]! == 0x8a) "expected Pong then one Close"
+  let .ok (_, frames) := (Frame.Decoder.new .server).feed writes[1]!
+    | throw (IO.userError "invalid Close after Pong")
+  expect (frames.size == 1 && frames[0]!.opcode == .close &&
+      frames[0]!.payload == ByteArray.mk #[0x03, 0xea]) "expected Close 1002 after Pong"
+
+def preemptedWriteRetirementTest : IO Unit := do
+  let transport ← link
+  let writes ← IO.mkRef 0
+  let retired ← IO.Promise.new
+  let client ← takeStart "preempted write" (← Connection.start .client { transport.client with
+    sendImpl := fun _ => do
+      writes.modify (· + 1)
+      pure (.ok ())
+    retireImpl := fun _ => retired.resolve () })
+  let wire := ByteArray.mk #[0x81, 0x80, 0, 0, 0, 0]
+  let checked ← IO.Promise.new
+  let resume ← IO.Promise.new
+  let pause : BaseIO Unit := do
+    checked.resolve ()
+    discard <| IO.wait resume.result?
+  let writing ← EAsync.asTask (prio := .dedicated) (Connection.sendWire client.runtime wire pause)
+  try
+    -- The writer has seen a live connection but has yet to acquire the gate.
+    expect (← Async.block (awaitTaskFinished checked.result? 500)) "writer missed the gate"
+    expect ((← client.runtime.state.tryAtomically get).isSome &&
+        (← client.runtime.writeGate.tryAtomically get) == some false)
+      "writer did not pause between the lifecycle check and the open write gate"
+    Connection.requestAbort client
+    expect (← Async.block (Internal.waitTaskWithin client.owner 500)) "preempted write blocked shutdown"
+    expect ((← client.runtime.writeGate.atomically get) && (← retired.isResolved))
+      "transport did not retire before the writer resumed"
+  finally
+    resume.resolve ()
+  expect ((← AsyncTask.block writing) matches .error { kind := .closed, .. })
+    "preempted writer passed the retired gate"
+  expect ((← Async.block (Connection.sendWire client.runtime wire)) matches .error { kind := .closed, .. })
+    "retired transport admitted a write"
+  expect ((← writes.get) == 0) "sendImpl ran after retirement"
+
+-- Keep the watchdog on the test thread even when a write occupies the only worker.
+private def expectSettled (task : Task α) (message : String) : IO Unit := do
+  let untilMs := (← IO.monoMsNow) + 1000
+  while !(← IO.hasFinished task) && (← IO.monoMsNow) < untilMs do IO.sleep 1
+  expect (← IO.hasFinished task) message
+
+private def blockWrite (started release : IO.Promise Unit) : IO (Except Transport.Failure Unit) := do
+  started.resolve ()
+  while !(← release.isResolved) do IO.sleep 1
+  pure (.ok ())
+
+private def blockWorkerWrite (started release : IO.Promise Unit) :
+    Async (Except Transport.Failure Unit) := do
+  Async.ofAsyncTask (← IO.asTask (prio := .default) (blockWrite started release))
+
+def retirementWakesWriteTest : IO Unit := do
+  let transport ← link
+  let started ← IO.Promise.new
+  let retired ← IO.Promise.new
+  let client ← takeStart "retirement wakeup" (← Connection.start .client { transport.client with
+    sendImpl := fun _ => blockWorkerWrite started retired
+    retireImpl := fun _ => retired.resolve () } { retireTimeoutMs := 2000 })
+  let closing ← Async.toIO (Connection.close client)
+  try
+    expectSettled started.result? "Close did not reach the worker"
+    expect (!(← retired.isResolved)) "transport retired before abort"
+    Connection.requestAbort client
+    -- The worker can only return once retirement runs. Require the owner to
+    -- join it before the retirement budget can expire.
+    expectSettled client.owner "retirement did not wake the pending write"
+    expect ((← retired.isResolved) && (← IO.hasFinished client.writer) &&
+        (← IO.hasFinished client.reader) && (← AsyncTask.block client.owner).kind == .aborted)
+      "abort did not retire and join the blocked writer"
+    expectSettled closing "abort left the Close caller pending"
+    expect ((← AsyncTask.block closing) matches .error { kind := .cancelled, .. })
+      "late write completion replaced the aborted Close"
+  finally
+    -- Unstick the worker on assertion failure.
+    retired.resolve ()
+
+def preloadedCloseDeadlineTest (synchronous : Bool) : IO Unit := do
+  let transport ← link
+  let started ← IO.Promise.new
+  let release ← IO.Promise.new
+  let aborted ← IO.Promise.new
+  let retired ← IO.Promise.new
+  let stream := { transport.client with
+    recvImpl := fun _ => pure (.ok (some (ByteArray.mk #[0x88, 0])))
+    sendImpl := fun bytes => do
+      transport.clientWire.modify (·.push bytes)
+      -- Also exercise a faulty adapter that blocks during initiation.
+      if synchronous then blockWrite started release else blockWorkerWrite started release
+    abortImpl := aborted.resolve ()
+    retireImpl := fun _ => retired.resolve () }
+  -- An inline writer would hang start itself. Keep release independent of
+  -- both startup and the ordinary worker so that regression fails promptly.
+  let startup ← IO.asTask (prio := .dedicated)
+    (Connection.start .client stream { closeTimeoutMs := 100, retireTimeoutMs := 30 })
+  let client ← try
+    expectSettled startup "preloaded Close blocked Connection.start"
+    let client ← takeStart "preloaded Close" (← AsyncTask.block startup)
+    expectSettled started.result? "preloaded Close reply did not start"
+    expect (!(← aborted.isResolved) && !(← IO.hasFinished client.owner))
+      "preloaded Close timed out before startup completed"
+    expectSettled client.owner "blocked initial Close reply prevented timeout publication"
+    let result ← AsyncTask.block client.owner
+    expect (result.kind == .timeout && result.peerClose?.isSome && result.localClose?.isSome &&
+        (← IO.hasFinished client.deadline) && (← aborted.isResolved) &&
+        (← client.runtime.terminal.isResolved) && !(← IO.hasFinished client.writer))
+      "owner did not publish the peer Close timeout while the reply was blocked"
+    unless synchronous do
+      expect (← retired.isResolved) "blocked initial Close reply prevented retirement"
+    pure client
+  finally
+    release.resolve ()
+  expectSettled retired.result? "preloaded Close never retired the transport"
+  expectSettled client.writer "preloaded Close left the writer running"
+  expectSettled client.reader "preloaded Close left the reader running"
+  let writes ← transport.clientWire.get
+  expect (writes.size == 1 && writes[0]![0]! == 0x88 && writes[0]![1]! == 0x80)
+    "expected exactly one masked empty Close reply"
+
+def blockingEchoDeadlineTest : IO Unit := do
+  let transport ← link
+  let started ← IO.Promise.new
+  let release ← IO.Promise.new
+  let retired ← IO.Promise.new
+  let wire := ByteArray.mk #[0x81, 1, 0x61, 0x83, 0]
+  -- Keep the handoff armed through the deadline, even on a slow test host.
+  let client ← takeStart "blocking echo" (← Connection.startWithHandoffTimer
+    (Connection.ProtocolHandoff.start 10000)
+    .client { transport.client with
+      recvImpl := fun _ => pure (.ok (some wire))
+      sendImpl := fun bytes =>
+        if bytes[0]! == 0x81 then blockWorkerWrite started release else pure (.ok ())
+      retireImpl := fun _ => retired.resolve () }
+    { closeTimeoutMs := 100, retireTimeoutMs := 20 })
+  let some (.message message) ← Connection.tryReceiveBufferedEvent client
+    | throw (IO.userError "missing text before the reserved opcode")
+  expect (message.kind == .text && message.data == "a".toUTF8) "wrong text for blocked echo"
+  let waiting ← Async.toIO (Connection.wait client)
+  let start ← IO.monoMsNow
+  let echo ← Async.toIO (Connection.send client message)
+  try
+    while !(← started.isResolved) && (← IO.monoMsNow) - start < 500 do IO.sleep 1
+    expect (← started.isResolved) "echo did not block during the protocol handoff"
+    let state ← client.runtime.state.atomically get
+    let some handoff := state.protocolHandoff?
+      | throw (IO.userError "missing handoff during echo")
+    let some (_, completion) := state.pendingWrites[0]?
+      | throw (IO.userError "missing pending echo")
+    -- Only the test thread and dedicated shutdown tasks can make progress.
+    while !(← IO.hasFinished waiting) && (← IO.monoMsNow) - start < 500 do IO.sleep 1
+    expect (← IO.hasFinished waiting) "blocked echo prevented Connection.wait"
+    let result ← AsyncTask.block waiting
+    expect (result.kind == .timeout && result.localClose?.bind (·.code?) == some .protocolError &&
+        (← client.runtime.terminal.isResolved))
+      "blocked echo prevented timeout publication with Close 1002"
+    expect (← retired.isResolved) "blocked echo prevented transport retirement"
+    expect ((← IO.hasFinished handoff.stopped) && (← AsyncTask.block handoff.stopped))
+      "blocked echo prevented handoff timer cancellation"
+    expect ((← completion.isResolved) &&
+        (completion.result?.get matches some (.error { kind := .timeout, .. })))
+      "termination did not settle the pending echo"
+  finally
+    release.resolve ()
+  expectSettled client.writer "echo writer did not stop after release"
+  expect ((← AsyncTask.block echo) matches .error { kind := .timeout, .. })
+    "late echo completion replaced the timeout"
+
+def blockingPongDeadlineTest (reserved : Bool) : IO Unit := do
+  let inbound ← Std.CloseableChannel.new none
+  let started ← IO.Promise.new
+  let release ← IO.Promise.new
+  let aborted ← IO.Promise.new
+  let retired ← IO.Promise.new
+  let writes ← IO.mkRef 0
+  let transport := stream inbound (← Std.CloseableChannel.new none) (← IO.mkRef #[])
+  let client ← takeStart "blocking Pong" (← Connection.start .client { transport with
+    abortImpl := aborted.resolve ()
+    retireImpl := fun _ => retired.resolve ()
+    sendImpl := fun bytes => do
+      writes.modify (· + 1)
+      if bytes[0]! == 0x8a then blockWorkerWrite started release else pure (.ok ()) }
+    { closeTimeoutMs := 100, retireTimeoutMs := 20 })
+  -- Run the watchdog on the test thread. The sole worker stays inside Pong
+  -- until both the joined Close and the connection owner have settled.
+  let start ← IO.monoMsNow
+  try
+    let ping := ByteArray.mk #[0x81, 1, 0x61, 0x89, 0]
+    -- A malformed suffix reserves Close 1002. Without it the application
+    -- queues its own Close behind the very same blocked Pong.
+    discard <| inbound.trySend (if reserved then ping ++ ByteArray.mk #[0x83, 0] else ping)
+    while !(← started.isResolved) && (← IO.monoMsNow) - start < 500 do IO.sleep 1
+    expect (← started.isResolved) "blocking Pong was not attempted"
+    let closing ← Async.toIO (Connection.close client)
+    expect (!(← IO.hasFinished closing)) "Close did not wait for the pending Pong"
+    while !(← IO.hasFinished closing) && (← IO.monoMsNow) - start < 500 do IO.sleep 1
+    expect (← IO.hasFinished closing) "public Close hung behind a blocking Pong"
+    expect (((← AsyncTask.block closing) matches .error { kind := .timeout, .. }) &&
+        (← IO.monoMsNow) - start ≥ 95)
+      "blocking Pong did not time out the unwritten Close"
+    while !(← IO.hasFinished client.owner) && (← IO.monoMsNow) - start < 500 do IO.sleep 1
+    expect ((← IO.hasFinished client.owner) && (← aborted.isResolved) &&
+        (← client.runtime.closeWritten.isResolved)) "blocking Pong prevented timeout publication"
+    expect (← retired.isResolved) "blocked Pong prevented transport retirement"
+    let result ← AsyncTask.block client.owner
+    let expected := if reserved then CloseCode.protocolError else CloseCode.normalClosure
+    expect (result.kind == .timeout && result.localClose?.bind (·.code?) == some expected)
+      "blocking Pong lost the original Close status"
+  finally
+    release.resolve ()
+  expectSettled client.writer "Pong writer did not stop after release"
+  discard <| AsyncTask.block client.writer
+  expect ((← writes.get) == 1) "writer sent another frame after Pong and retirement"
+
+def separateReadFailureTest : IO Unit := Async.block do
+  let transport ← link
+  let client ← takeStart "separate reads" (← Connection.start .client transport.client)
+  expect (← transport.server.send (ByteArray.mk #[0x81, 1, 0x61])).isOk "failed to send text"
+  expect ((← Connection.receive client) matches .ok (some (.message _))) "missing text"
+  expect (← transport.server.send (ByteArray.mk #[0x80, 0])).isOk "failed to send continuation"
+  expect ((← Connection.wait client).kind == .protocolError) "missing continuation error"
+  expect (← client.runtime.state.atomically do pure (← get).protocolHandoff?.isNone)
+    "a previous read armed an unrelated protocol handoff"
+  expectFailureClose transport.clientWire 1002 "failure on a later read"
+
 def failureCloseDeadlineTest : IO Unit := do
   let inbound ← Std.CloseableChannel.new (some 1)
   let outbound ← Std.CloseableChannel.new (some 0)
   let capture ← IO.mkRef #[]
-  -- Hold the failure Close write while the deadline is armed after the handoff.
+  -- Hold the failure Close write beyond the handoff, with the deadline still armed.
   discard <| inbound.trySend (ByteArray.mk #[0x81, 1, 0x61, 0x80, 0])
   let client ← takeStart "failure Close deadline" (← Connection.start .client
     (stream inbound outbound capture) { retireTimeoutMs := 1 })
   expect (← Async.block (awaitWriteCount capture 1 500)) "failure Close was not queued"
   let some handoff ← client.runtime.state.atomically do pure (← get).protocolHandoff?
     | throw (IO.userError "missing protocol handoff")
-  expect (!(← AsyncTask.block handoff) && (← client.runtime.closeStarted.isResolved) &&
+  expect (!(← AsyncTask.block handoff.stopped) && (← client.runtime.closeStarted.isResolved) &&
       !(← IO.hasFinished client.deadline)) "expected an armed Close deadline after handoff"
-  -- Keep the sole worker busy ahead of selector cleanup. The dedicated
-  -- retirement monitor can still publish if the deadline join is bounded.
+  -- Keep the sole worker busy while the dedicated owner joins the deadline.
   BaseIO.chainTask client.runtime.closeFinished.result? (prio := Task.Priority.max) fun _ =>
     IO.sleep 20
   let stopped ← IO.Promise.new
   BaseIO.chainTask client.runtime.terminal.result? (sync := true) fun _ => do
-    stopped.resolve ((← IO.hasFinished handoff) && (← IO.hasFinished client.deadline))
+    stopped.resolve ((← IO.hasFinished handoff.stopped) && (← IO.hasFinished client.deadline))
   discard <| IO.wait (← outbound.recv)
   let termination ← Async.block (Connection.wait client)
   expect (termination.kind == .protocolError) "failure Close lost the protocol error"
@@ -639,7 +1086,7 @@ def cancelledReceiveDoesNotConsumeTest : IO Unit := Async.block do
   discard <| Connection.close client
   discard <| Connection.wait server
 
-def fragmentedCloseRaceTest : IO Unit := Async.block do
+def fragmentedCloseRaceTest (stall := false) : IO Unit := Async.block do
   let inbound ← Std.CloseableChannel.new (some 2)
   let capture ← IO.mkRef #[]
   let firstWrite ← IO.Promise.new
@@ -669,6 +1116,18 @@ def fragmentedCloseRaceTest : IO Unit := Async.block do
   })
   let dataTask ← Async.toIO (Connection.sendText client "fragmented")
   discard <| Async.ofTask firstWrite.result?
+  if stall then
+    -- The next fragment services the buffered Close inside sendData.
+    try
+      let closing ← Async.toIO (Connection.close client)
+      expect (← Internal.waitTaskWithin client.owner 500) "first fragment prevented retirement"
+      expect ((← Async.ofAsyncTask closing) matches .error { kind := .timeout, .. })
+        "Close behind the first fragment did not time out"
+    finally
+      releaseFirst.resolve ()
+    discard <| Async.ofAsyncTask client.writer
+    expect ((← capture.get).size == 1) "writer sent a Close or another fragment after retirement"
+    return
   let pingTask ← Async.toIO (Connection.ping client "must-not-follow-close".toUTF8)
   Std.Async.sleep (Std.Time.Millisecond.Offset.ofNat 5)
   let releaseTask ← Async.toIO do
@@ -845,26 +1304,44 @@ public def main (args : List String) : IO Unit := do
   -- Exit immediately after the last WebSocket operation, with no other tests
   -- to keep the task manager alive through the next cancellation scan.
   if args == ["--exit-after-close"] then return ← cleanPairTest
-  if args == ["--failure-close-deadline"] then return ← failureCloseDeadlineTest
+  if args == ["--failure-close-deadline"] then
+    preemptedWriteRetirementTest
+    failureCloseDeadlineTest
+    blockingPongDeadlineTest (reserved := true)
+    blockingPongDeadlineTest (reserved := false)
+    blockingEchoDeadlineTest
+    blockingFinishSendTest (yieldFirst := false)
+    return ← blockingFinishSendTest (yieldFirst := true)
   let exe ← IO.appPath
   let deadline ← IO.Process.output {
     cmd := exe.toString, args := #["--failure-close-deadline"],
     env := #[("LEAN_NUM_THREADS", some "1")] }
   expect (deadline.exitCode == 0) s!"failure Close deadline test failed: {deadline.stderr}"
+  retirementWakesWriteTest
+  preloadedCloseDeadlineTest (synchronous := false)
+  preloadedCloseDeadlineTest (synchronous := true)
   for i in [:12] do
     let child ← IO.Process.output { cmd := exe.toString, args := #["--exit-after-close"] }
     expect (child.exitCode == 0) s!"close and exit {i} failed ({child.exitCode}): {child.stderr}"
   timeoutTest
   shutdownFailureTest
+  cancelledCloseAdmissionTest
   blockingRetirementTimeoutTest (yieldFirst := false)
   blockingRetirementTimeoutTest (yieldFirst := true)
   finalEventBeforeEofTest
   stalledEofRetirementTest
   compressionTest
+  truncatedCompressionTest
   invalidOutboundTest
   closeStopsSameChunkTest
   validPrefixBeforeProtocolFailureTest
+  echoBeforeProtocolFailureTest
   abortDuringProtocolHandoffTest
+  closeDuringProtocolHandoffTest
+  closeDuringAutomaticPongTest (stall := false)
+  closeDuringAutomaticPongTest (stall := true)
+  closeDuringAutomaticPongTest (stall := true) (throwOnAbort := true)
+  separateReadFailureTest
   incrementalUtf8FailureTest
   incomingBackpressureTest
   cancellationWatcherTest
@@ -872,6 +1349,7 @@ public def main (args : List String) : IO Unit := do
   suspendedSendTest
   cancelledReceiveDoesNotConsumeTest
   fragmentedCloseRaceTest
+  fragmentedCloseRaceTest (stall := true)
   pongAfterLocalCloseTest
   forcedAdmissionCancellationTest
   cooperativeBatchTest

@@ -179,6 +179,23 @@ def http2RejectionOctetsTest : IO Unit := do
       expect (rejection.headers.getAllOctets "x-reason" == #[rawValue])
         "HTTP/2 rejection changed invalid UTF-8 field octets"
 
+def http2RejectionHeaderTests : IO Unit := do
+  let request := h2Request (Http2.Headers.singleton "sec-websocket-version" "13")
+  for (name, value) in [
+      ("Keep-Alive", "timeout=5"), ("Proxy-Connection", "keep-alive"),
+      ("Connection", "close"), ("Transfer-Encoding", "chunked"), ("Upgrade", "websocket"),
+      ("TE", "gzip"), ("TE", "trailers")] do
+    let extraHeaders ← match Ws.Headers.empty.insert name value with
+      | .ok headers => pure headers
+      | .error error => throw (IO.userError error.message)
+    let handler ← takeHandler <| Server.extendedConnectHandler
+      (fun _ => pure (.reject { status := 403, extraHeaders })) (fun _ => pure ())
+    match ← Async.block (handler request) with
+    | .accept _ => throw (IO.userError s!"HTTP/2 rejection with {name} was accepted")
+    | .reject rejection =>
+        expect (rejection.status == 500 && rejection.headers.isEmpty)
+          s!"invalid HTTP/2 rejection field {name} with value {value} did not yield an empty 500"
+
 def blockingOpeningTest (label : String) (blockRead := false) (suspendPolicy := false)
     (suspendCleanup := false) : IO Unit := do
   let transport ← memoryStream (some (requestWire "Sec-WebSocket-Version: 13\r\n"))
@@ -582,6 +599,7 @@ def main : IO Unit := do
   http1VersionTests
   http2VersionTests
   http2RejectionOctetsTest
+  http2RejectionHeaderTests
   openingDeadlineTests
   cancelledOpeningTests
   shortRetirementDeadlineTest

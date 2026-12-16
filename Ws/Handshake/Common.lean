@@ -167,14 +167,14 @@ def parseSubprotocols (headers : Headers) : Except Error (Array Subprotocol) := 
 
 def selectedSubprotocol (headers : Headers) (offered : Array Subprotocol) :
     Except Error (Option Subprotocol) := do
-  let selected ← parseSubprotocols headers
-  match selected with
-  | #[] => pure none
-  | #[protocol] =>
-      unless offered.any fun candidate => candidate == protocol do
-        throw (Error.handshake "server selected a WebSocket subprotocol that was not offered")
-      pure (some protocol)
-  | _ => throw (Error.handshake "server selected more than one WebSocket subprotocol")
+  -- RFC 6455 §§4.3 and 11.3.4 allow one token in a single response field.
+  let some bytes ← Headers.getUnique? headers "sec-websocket-protocol" | return none
+  let some value := Header.asciiString? bytes
+    | throw (Error.handshake "Sec-WebSocket-Protocol must contain ASCII")
+  let protocol ← Subprotocol.parse value
+  unless offered.any fun candidate => candidate == protocol do
+    throw (Error.handshake "server selected a WebSocket subprotocol that was not offered")
+  pure (some protocol)
 
 def validateNegotiatedExtensions (offered negotiated : Array Extension) : Except Error Unit := do
   for extension in negotiated do
