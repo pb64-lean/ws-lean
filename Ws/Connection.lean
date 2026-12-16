@@ -93,6 +93,7 @@ private structure State where
   localClose? : Option Message.Close := none
   peerClose? : Option Message.Close := none
   abortRequested : Bool := false
+  protocolHandoff? : Option (AsyncTask Bool) := none
   closeTimedOut : Bool := false
   terminalReceiveError? : Option ReceiveError := none
   /-- Signals convey readiness only. Cancellation never consumes an event or permit. -/
@@ -234,9 +235,13 @@ Lean's IO.cancel sets this flag but does not notify a suspended task. -/
 @[extern "ws_pending_task_cancelled"]
 private opaque pendingTaskCancelled (task : @& AsyncTask α) : BaseIO Bool
 
+private structure CancellationWatcher where
+  stop : Std.CancellationToken
+  done : AsyncTask Unit
+
 private structure PendingCancellations where
   nextId : Nat := 0
-  running : Bool := false
+  watcher? : Option CancellationWatcher := none
   active : Std.HashMap Nat (BaseIO Bool × Std.CancellationToken) := {}
   deriving Inhabited
 
@@ -245,20 +250,31 @@ private initialize pendingCancellations : Std.Mutex PendingCancellations ← Std
 /-- One lazy timer across all sends and receives bridges raw IO.cancel to a
 token. It never probes a queue or wakes an uncancelled caller. The lock prevents
 a registered task from returning while its flag is being read. -/
-private partial def watchCancellations : IO Unit := do
-  -- Schedule each tick independently so a long-lived idle connection does
-  -- not retain a chain of suspended continuations for previous ticks.
-  let timer ← Async.toIO (Std.Async.sleep 32)
-  IO.chainTask timer fun _ => do
-    let active ← pendingCancellations.atomically do
-      let state ← get
-      if state.active.isEmpty then
-        set { state with running := false, active := {} }
-        return false
-      for (_, (isCancelled, cancelled)) in state.active do
+private def watchCancellations (stop : Std.CancellationToken) : Async Unit := do
+  repeat
+    -- Each selector unregisters the losing wait, including the timer on stop.
+    Selectable.one #[.case (← Selector.sleep 32) pure, .case stop.selector pure]
+    let stopped ← pendingCancellations.atomically do
+      -- A tick can race the last removal and a new watcher's registration.
+      if ← stop.isCancelled then return true
+      for (_, (isCancelled, cancelled)) in (← get).active do
         if ← isCancelled then cancelled.cancel
-      return true
-    if active then watchCancellations
+      return false
+    if stopped then return
+
+private def unregisterCancellation (id : Nat) : Async Unit := do
+  let done? ← pendingCancellations.atomically do
+    let state ← get
+    let active := state.active.erase id
+    unless active.isEmpty do
+      set { state with active }
+      return none
+    set { state with active := {}, watcher? := none }
+    let some watcher := state.watcher? | return none
+    watcher.stop.cancel
+    return some watcher.done
+  -- Join outside the lock so a racing tick can finish and new calls can register.
+  if let some done := done? then Async.ofAsyncTask done
 
 /-- Register the exact task returned by Async.toIO before it may run. The
 registry retains a flag probe so different result types can share the timer. -/
@@ -271,16 +287,20 @@ private def withCancellationWatch [Nonempty α]
     try
       action id task cancelled
     finally
-      pendingCancellations.atomically do
-        modify fun state => { state with active := state.active.erase id }
-  let (id, startWatcher) ← pendingCancellations.atomically do
-    modifyGet fun state =>
-      let id := state.nextId
-      ((id, !state.running), {
-        running := true, nextId := id + 1,
-        active := state.active.insert id (pendingTaskCancelled task, cancelled) })
+      unregisterCancellation id
+  let id ← pendingCancellations.atomically do
+    let state ← get
+    let watcher ← match state.watcher? with
+      | some watcher => pure watcher
+      | none => do
+        let stop ← Std.CancellationToken.new
+        pure { stop, done := ← EAsync.asTask (watchCancellations stop) }
+    let id := state.nextId
+    set { state with
+      watcher? := some watcher, nextId := id + 1,
+      active := state.active.insert id (pendingTaskCancelled task, cancelled) }
+    return id
   started.resolve (id, task)
-  if startWatcher then watchCancellations
   Async.ofAsyncTask task
 
 private def waitForNotification (ready : IO.Promise Unit)
@@ -841,7 +861,15 @@ private def failProtocolAfterPublishedData (runtime : Runtime) (error : Error)
     -- Preserve wire order across the application boundary as well as the
     -- parser boundary. Give an already-published message a bounded handoff
     -- before the failure Close takes ownership of the writer.
-    Std.Async.sleep (Std.Time.Millisecond.Offset.ofNat 5)
+    -- Register under the abort lock so retirement cannot miss a late timer.
+    let handoff? ← runtime.state.atomically do
+      if (← get).abortRequested then return none
+      let handoff ← Async.toIO <|
+        Ws.Internal.waitTaskWithin (AsyncTask.ofPurePromise runtime.closeFinished) 5
+      modify fun state => { state with protocolHandoff? := some handoff }
+      return some handoff
+    let some handoff := handoff? | return .aborted
+    if ← Async.ofAsyncTask handoff then return .aborted
   failReader runtime (receiveErrorOfProtocol error)
 
 private inductive ReadyDataResult where
@@ -1093,7 +1121,7 @@ private def finishRuntimeCore (runtime : Runtime) (kind : TerminationKind)
   closeChannel runtime.incoming
   signalCloseWritten runtime (.error {
     kind := .closed, message := "WebSocket connection terminated before Close was written" })
-  -- The close deadline has already been joined or bounded with the children.
+  -- Both shutdown paths have already joined the Close deadline.
   -- abortSignal is a synchronous view of this promise, so no worker is needed.
   runtime.abortStarted.resolve ()
   if closeCompression then
@@ -1119,8 +1147,9 @@ private def finishRuntime (runtime : Runtime) : IO (AsyncTask Termination) := do
 private def abortRuntime (runtime : Runtime) (reader : AsyncTask ReaderResult)
     (writer : AsyncTask WriterResult) (deadline : AsyncTask Unit)
     (kind : TerminationKind) (detail? : Option String) :
-    IO (AsyncTask Termination) := do
-  runtime.state.atomically do modify fun state => { state with abortRequested := true }
+    Async (AsyncTask Termination) := do
+  let handoff? ← runtime.state.atomically do
+    modifyGet fun state => (state.protocolHandoff?, { state with abortRequested := true })
   -- EOF without WebSocket Close still stops both protocol workers. On
   -- HTTP/1, let TLS retirement flush a reciprocal close_notify. HTTP/2
   -- requires stream cancellation when the tunnel ended prematurely. On
@@ -1134,6 +1163,12 @@ private def abortRuntime (runtime : Runtime) (reader : AsyncTask ReaderResult)
   closeWriterChannels runtime
   signalCloseFinished runtime
   signalCloseStarted runtime
+  -- Selectable.one unregisters the handoff timer before returning. Join just
+  -- that race outside the lock, even if the bounded reader join later expires.
+  if let some handoff := handoff? then discard <| awaitReady handoff
+  -- Signalling closeFinished only schedules selector cleanup. Join the Close
+  -- deadline before the retirement monitor can publish on timeout.
+  discard <| awaitReady deadline
   -- Begin adapter retirement before waiting on children. It may wake a native
   -- send/ack waiter that prompt protocol abort alone cannot interrupt.
   let retireBy := (← IO.monoMsNow) + runtime.config.retireTimeoutMs
@@ -1143,8 +1178,7 @@ private def abortRuntime (runtime : Runtime) (reader : AsyncTask ReaderResult)
   -- Join the already running tasks under one budget, preserving the original
   -- failure even when a child fails or misses the deadline.
   let stopped := Task.bind reader (sync := true) fun _ =>
-    Task.bind writer (sync := true) fun _ =>
-      Task.bind deadline (sync := true) fun _ => retirement
+    Task.bind writer (sync := true) fun _ => retirement
   monitorRetirement stopped retireBy fun result => do
     match result with
     | none =>

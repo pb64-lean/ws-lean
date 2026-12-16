@@ -59,7 +59,6 @@ lean_assurance_test(
         "Ws.Connection.deliverReadyData",
         "Ws.Connection.readerLoop",
         "Ws.Connection.servicePendingControls",
-        "Ws.Connection.watchCancellations",
         "Ws.Connection.writerLoop",
         "Ws.Frame.Decoder.feedFrames",
         "Ws.Frame.maskOwned",
