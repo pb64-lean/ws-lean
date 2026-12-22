@@ -50,6 +50,9 @@ def main : IO Unit := do
   expect (ipv6.authority == "[2001:db8::1]:80") "explicit default port was lost"
   let ipv4 ← take "canonical IPv4 endpoint" (Endpoint.parse "ws://127.0.0.1/")
   expect (ipv4.serverName == "127.0.0.1") "canonical IPv4 host was changed"
+  let escaped := "ws://192.0.2.255:65535/a%2fb:@?x=%FF?y"
+  let endpoint ← take "escaped target" (Endpoint.parse escaped)
+  expect (endpoint.uri == escaped) "target escapes or delimiters were changed"
 
   for (label, uri) in #[
     ("wrong scheme", "http://example.com/"),
@@ -74,6 +77,8 @@ def main : IO Unit := do
     ("trailing-dot hexadecimal IPv4 host", "ws://0x7f000001./"),
     ("non-ASCII port digit with ASCII low byte", "ws://example.com:ı/"),
     ("bad percent", "ws://example.com/%2"),
+    ("truncated query escape", "ws://example.com/?x=%"),
+    ("non-ASCII query with ASCII low byte", "ws://example.com/?x=Ł"),
     ("non-ASCII percent hex with ASCII low byte", "ws://example.com/%Ł1"),
     ("raw space", "ws://example.com/a b"),
     ("raw angle", "ws://example.com/<x>")

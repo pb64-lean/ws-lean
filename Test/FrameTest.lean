@@ -56,12 +56,17 @@ def main : IO Unit := do
     fin := false, opcode := .binary, payload := payloadOfSize 7
   }
 
-  for size in #[0, 1, 125, 126, 65535, 65536] do
+  let lengths : Array (Nat × Array UInt8) := #[
+    (0, #[0]), (1, #[1]), (125, #[125]), (126, #[126, 0, 126]),
+    (0x1234, #[126, 0x12, 0x34]), (65535, #[126, 0xff, 0xff]),
+    (65536, #[127, 0, 0, 0, 0, 0, 1, 0, 0]),
+    (0x10203, #[127, 0, 0, 0, 0, 0, 1, 2, 3])
+  ]
+  for (size, lengthBytes) in lengths do
     let frame : Frame.Frame := { opcode := .binary, payload := payloadOfSize size }
     let wire ← take "boundary encode" (Frame.encode .server none frame)
-    let code := (wire[1]! &&& 0x7f).toNat
-    let expectedCode := if size <= 125 then size else if size <= 65535 then 126 else 127
-    expect (code == expectedCode) s!"wrong length code at boundary {size}"
+    expect (wire.extract 1 (1 + lengthBytes.size) == ByteArray.mk lengthBytes)
+      s!"wrong wire length for {size} bytes"
     let (decoder, frames) ← take "boundary decode" ((Frame.Decoder.new .client).feed wire)
     expect (frames == #[frame] && decoder.buffered.isEmpty)
       s!"boundary frame {size} did not roundtrip"

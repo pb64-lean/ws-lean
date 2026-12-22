@@ -2,6 +2,8 @@ module
 
 public import Ws.Basic
 public import Std.Net.Addr
+import CommonUtils.Net.Ip
+import CommonUtils.Text.Ascii
 
 public section
 
@@ -47,6 +49,8 @@ structure Endpoint where
 
 namespace Endpoint
 
+open CommonUtils.Text
+
 private def splitAuthority : List Char -> List Char × List Char
   | [] => ([], [])
   | chars@(c :: rest) =>
@@ -77,29 +81,12 @@ private def splitLastColon (chars : List Char) : List Char × Option (List Char)
         loop rest (c :: before) last?
   loop chars [] none
 
-private def validPercentEscapes : List Char -> Bool
-  | [] => true
-  | '%' :: a :: b :: rest =>
-      a.toNat < 128 && b.toNat < 128 &&
-        Byte.isHexDigit (UInt8.ofNat a.toNat) &&
-        Byte.isHexDigit (UInt8.ofNat b.toNat) && validPercentEscapes rest
-  | '%' :: _ => false
-  | c :: rest => c.toNat < 128 && validPercentEscapes rest
-
 private def validRegNameChar (c : Char) : Bool :=
-  let b := UInt8.ofNat c.toNat
-  c.toNat < 128 && ((0x30 <= b && b <= 0x39) ||
-    (0x41 <= b && b <= 0x5a) ||
-    (0x61 <= b && b <= 0x7a) ||
-    c == '-' || c == '.' || c == '_' || c == '~' || c == '%' ||
-    c == '!' || c == '$' || c == '&' || c == '\'' || c == '(' ||
-    c == ')' || c == '*' || c == '+' || c == ',' || c == ';' || c == '=')
+  Ascii.isAlnum c || "-._~!$&'()*+,;=".contains c
 
 private def validRegName (chars : List Char) : Bool :=
-  -- Connector, SNI, and certificate identity must use one canonical spelling.
-  -- Percent-encoded reg-names need URI host decoding and IDNA policy that this
-  -- ASCII endpoint type deliberately does not claim.
-  !chars.isEmpty && !chars.contains '%' && chars.all validRegNameChar
+  -- Reject escapes so the connector, SNI and certificate checks share one spelling.
+  !chars.isEmpty && chars.all validRegNameChar
 
 private def validIpLiteral (chars : List Char) : Bool :=
   let value := String.ofList chars
@@ -110,39 +97,25 @@ private def validIpLiteral (chars : List Char) : Bool :=
 
 private def legacyNumericPart (chars : List Char) : Bool :=
   match chars with
-  | '0' :: marker :: digits =>
-      if marker == 'x' || marker == 'X' then
-        !digits.isEmpty && digits.all fun c =>
-          c.toNat < 128 && Byte.isHexDigit (UInt8.ofNat c.toNat)
-      else
-        chars.all fun c => c.toNat < 128 && Byte.isDigit (UInt8.ofNat c.toNat)
-  | _ => !chars.isEmpty && chars.all fun c =>
-      c.toNat < 128 && Byte.isDigit (UInt8.ofNat c.toNat)
+  | '0' :: 'x' :: digits | '0' :: 'X' :: digits =>
+      !digits.isEmpty && digits.all Ascii.isHexDigit
+  | _ => !chars.isEmpty && chars.all Ascii.isDigit
 
 /-- Detect numeric-looking dotted names and the one- through four-part legacy
 decimal, octal-like, and hexadecimal forms that resolvers may reinterpret. -/
 private def looksLikeLegacyIpv4 (chars : List Char) : Bool :=
-  let decimalAndDots := chars.all fun c =>
-    c == '.' || (c.toNat < 128 && Byte.isDigit (UInt8.ofNat c.toNat))
+  let decimalAndDots := chars.all fun c => c == '.' || Ascii.isDigit c
   let core := if chars.getLast? == some '.' then chars.dropLast else chars
   let parts := core.splitOnP (· == '.')
   decimalAndDots || (parts.length <= 4 && parts.all legacyNumericPart)
-
-private def validCanonicalIpv4 (chars : List Char) : Bool :=
-  let parts := chars.splitOnP (· == '.')
-  parts.length == 4 && parts.all fun part =>
-    !part.isEmpty && (part.length == 1 || part.head? != some '0') &&
-      part.all (fun c => c.toNat < 128 && Byte.isDigit (UInt8.ofNat c.toNat)) &&
-      part.foldl (fun value c => value * 10 + c.toNat - '0'.toNat) 0 <= 255
 
 private def parsePort (chars : List Char) : Except Error Nat := do
   if chars.isEmpty then
     throw (Error.invalidArgument "WebSocket URI has an empty port")
   let port ← chars.foldlM (init := 0) fun value c => do
-    let byte := UInt8.ofNat c.toNat
-    unless c.toNat < 128 && Byte.isDigit byte do
+    unless Ascii.isDigit c do
       throw (Error.invalidArgument "WebSocket URI port is not decimal")
-    let next := value * 10 + (byte.toNat - 0x30)
+    let next := value * 10 + (c.toNat - '0'.toNat)
     if next > 65535 then
       throw (Error.invalidArgument "WebSocket URI port exceeds 65535")
     pure next
@@ -179,23 +152,17 @@ private def parseAuthority (scheme : Scheme) (chars : List Char) :
         throw (Error.invalidArgument "WebSocket URI has an invalid host")
       let host := String.ofList hostChars
       if looksLikeLegacyIpv4 hostChars then
-        unless validCanonicalIpv4 hostChars do
+        unless (CommonUtils.Net.parseIpv4? host).isSome do
           throw (Error.invalidArgument "numeric WebSocket hosts must use canonical IPv4 syntax")
       match portChars? with
       | none => pure (host, host, scheme.defaultPort, false)
       | some portChars => pure (host, host, ← parsePort portChars, true)
 
-private def validTargetChar (c : Char) : Bool :=
-  let b := UInt8.ofNat c.toNat
-  c.toNat < 128 && ((0x30 <= b && b <= 0x39) || (0x41 <= b && b <= 0x5a) ||
-    (0x61 <= b && b <= 0x7a) || c == '-' || c == '.' || c == '_' ||
-    c == '~' || c == '!' || c == '$' || c == '&' || c == '\'' ||
-    c == '(' || c == ')' || c == '*' || c == '+' || c == ',' ||
-    c == ';' || c == '=' || c == ':' || c == '@' || c == '/' ||
-    c == '?' || c == '%')
-
-private def validTargetChars (chars : List Char) : Bool :=
-  validPercentEscapes chars && chars.all validTargetChar
+private def validTargetChars : List Char -> Bool
+  | [] => true
+  | '%' :: a :: b :: rest =>
+      Ascii.isHexDigit a && Ascii.isHexDigit b && validTargetChars rest
+  | c :: rest => (validRegNameChar c || ":@/?".contains c) && validTargetChars rest
 
 /-- Parse an ASCII absolute `ws` or `wss` URI whose reg-name host is already an
 IDNA A-label. Fragments, user information, percent-encoded hosts, IPvFuture,

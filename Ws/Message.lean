@@ -1,5 +1,6 @@
 module
 
+import CommonUtils.Bytes.Endian
 public import Ws.Frame
 public import Ws.Utf8
 
@@ -82,20 +83,17 @@ def payload (role : Role) (close : Close) : Except Error ByteArray := do
       Utf8.validate close.reasonBytes
       if close.reasonBytes.size > 123 then
         throw (Error.invalidArgument "WebSocket close reason exceeds 123 bytes")
-      pure <| (ByteArray.empty
-        |>.push (UInt8.ofNat (code.value / 256))
-        |>.push (UInt8.ofNat code.value)).append close.reasonBytes
+      pure <| (CommonUtils.Bytes.putUInt16BE code.value.toUInt16).append close.reasonBytes
 
 end Close
 
 private def parseClose (senderRole : Role) (payload : ByteArray) : Except Error Close := do
   if payload.isEmpty then
     pure {}
-  else if payload.size == 1 then
-    throw (Error.protocol "a WebSocket close payload cannot contain one byte")
   else
-    let value := payload[0]!.toNat * 256 + payload[1]!.toNat
-    let some code := CloseCode.ofWire? value
+    let some value := CommonUtils.Bytes.getUInt16BE? payload
+      | throw (Error.protocol "a WebSocket close payload cannot contain one byte")
+    let some code := CloseCode.ofWire? value.toNat
       | throw (Error.protocol "invalid WebSocket close status")
     unless code.maySend senderRole do
       throw (Error.protocol "WebSocket close status cannot be sent by the peer")

@@ -1,6 +1,7 @@
 module
 
 public import Std
+import CommonUtils.Text.Ascii
 
 public section
 
@@ -124,28 +125,25 @@ structure Limits where
 
 namespace Byte
 
-def isAscii (byte : UInt8) : Bool := byte < 0x80
+open CommonUtils.Text
 
-def isDigit (byte : UInt8) : Bool := 0x30 <= byte && byte <= 0x39
+def isAscii (byte : UInt8) : Bool := Ascii.isAscii byte
 
-def isHexDigit (byte : UInt8) : Bool :=
-  isDigit byte || (0x41 <= byte && byte <= 0x46) ||
-    (0x61 <= byte && byte <= 0x66)
+def isDigit (byte : UInt8) : Bool := Ascii.isDigit byte
 
-def asciiLower (byte : UInt8) : UInt8 :=
-  if 0x41 <= byte && byte <= 0x5a then byte + 0x20 else byte
+def isHexDigit (byte : UInt8) : Bool := Ascii.isHexDigit byte
+
+def asciiLower (byte : UInt8) : UInt8 := Ascii.toLowerByte byte
 
 /-- RFC 9110 `tchar`. -/
 def isToken (byte : UInt8) : Bool :=
-  (0x30 <= byte && byte <= 0x39) ||
-  (0x41 <= byte && byte <= 0x5a) ||
-  (0x61 <= byte && byte <= 0x7a) ||
+  Ascii.isAlnum byte ||
   byte == 0x21 || byte == 0x23 || byte == 0x24 || byte == 0x25 ||
   byte == 0x26 || byte == 0x27 || byte == 0x2a || byte == 0x2b ||
   byte == 0x2d || byte == 0x2e || byte == 0x5e || byte == 0x5f ||
   byte == 0x60 || byte == 0x7c || byte == 0x7e
 
-def isVisibleAscii (byte : UInt8) : Bool := 0x21 <= byte && byte <= 0x7e
+def isVisibleAscii (byte : UInt8) : Bool := Ascii.isVisible byte
 
 def isOws (byte : UInt8) : Bool := byte == 0x20 || byte == 0x09
 

@@ -1,5 +1,6 @@
 module
 
+import CommonUtils.Bytes.Endian
 import HaclStar.Random
 import Std.Data.HashMap
 public import Std.Async.Timer
@@ -557,8 +558,7 @@ private def submitClose (runtime : Runtime) (value : Message.Close)
 private def randomMaskKey : IO (Except SendError UInt32) := do
   try
     let bytes ← HaclStar.Random.bytes 4
-    pure <| .ok (bytes[0]!.toUInt32 <<< 24 ||| bytes[1]!.toUInt32 <<< 16 |||
-      bytes[2]!.toUInt32 <<< 8 ||| bytes[3]!.toUInt32)
+    pure <| .ok (CommonUtils.Bytes.getUInt32BE? bytes).get!
   catch error =>
     pure (.error { kind := .transport, message := s!"WebSocket masking key: {error}" })
 

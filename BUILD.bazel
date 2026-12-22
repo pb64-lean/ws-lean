@@ -32,6 +32,11 @@ lean_library(
         "//native:ws_deflate_ffi",
         "@http2_lean//:http2",
         "@http2_lean//:runtime",
+        "@lean_common_utils//lean/CommonUtils/Bytes:endian",
+        "@lean_common_utils//lean/CommonUtils/Codecs:base64",
+        "@lean_common_utils//lean/CommonUtils/Net:ip",
+        "@lean_common_utils//lean/CommonUtils/Text:ascii",
+        "@lean_common_utils//lean/CommonUtils/Text:utf8",
     ],
 )
 
@@ -48,6 +53,7 @@ lean_assurance_test(
     ],
     module_prefixes = ["Ws"],
     unaudited_module_prefixes = [
+        "CommonUtils",
         "HaclStar",
         "Http2",
         "TLS13",

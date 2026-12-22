@@ -17,6 +17,27 @@ def expectInvalid (label : String) (bytes : ByteArray) : IO Unit :=
   | .ok _ => throw (IO.userError s!"{label}: invalid UTF-8 was accepted")
 
 def main : IO Unit := do
+  let prefixes : Array (Array UInt8 × Utf8.State) := #[
+    (#[0xdf], { remaining := 1, codepoint := 31, minimum := 0x80 }),
+    (#[0xe0], { remaining := 2, minimum := 0x800, nextMinimum := 0xa0 }),
+    (#[0xed], { remaining := 2, codepoint := 13, minimum := 0x800, nextMaximum := 0x9f }),
+    (#[0xf0], { remaining := 3, minimum := 0x10000, nextMinimum := 0x90 }),
+    (#[0xf4], { remaining := 3, codepoint := 4, minimum := 0x10000, nextMaximum := 0x8f }),
+    (#[0xf4, 0x8f], { remaining := 2, codepoint := 0x10f, minimum := 0x10000 }),
+    (#[0xf4, 0x8f, 0xbf], { remaining := 1, codepoint := 0x43ff, minimum := 0x10000 })
+  ]
+  for (bytes, expected) in prefixes do
+    let state ← take "UTF-8 prefix" (Utf8.feed {} (ByteArray.mk bytes))
+    expect (state == expected) s!"wrong UTF-8 state after {bytes}"
+
+  let .error continuation := Utf8.feedByte { remaining := 1 } 0x7f
+    | throw (IO.userError "accepted an invalid continuation")
+  expect (continuation == Error.invalidPayload "invalid UTF-8 continuation byte")
+    "wrong continuation error"
+  let .error scalar := Utf8.feedByte { remaining := 1, codepoint := 0x360 } 0x80
+    | throw (IO.userError "accepted a surrogate in a caller-supplied state")
+  expect (scalar == Error.invalidPayload "invalid UTF-8 scalar value") "wrong scalar error"
+
   let valid : Array ByteArray := #[
     ByteArray.empty,
     ByteArray.mk #[0x00, 0x41, 0x7f],

@@ -1,5 +1,6 @@
 module
 
+import CommonUtils.Bytes.Endian
 public import Ws.Basic
 import all Ws.Basic
 public import Ws.Utf8
@@ -7,6 +8,8 @@ public import Ws.Utf8
 public section
 
 namespace Ws.Frame
+
+open CommonUtils.Bytes
 
 inductive Opcode where
   | continuation
@@ -91,21 +94,6 @@ private def applyMaskFrom (key : UInt32) (payloadOffset : Nat)
       | _ => (key <<< 24) ||| (key >>> 8)
     maskOwned key 0 (bytes.extract first stop)
 
-private def maskKeyAt (bytes : ByteArray) (offset : Nat) : UInt32 :=
-  bytes[offset]!.toUInt32 <<< 24 |||
-    bytes[offset + 1]!.toUInt32 <<< 16 |||
-    bytes[offset + 2]!.toUInt32 <<< 8 |||
-    bytes[offset + 3]!.toUInt32
-
-private def readUnsignedLoop (bytes : @& ByteArray) : Nat → Nat → Nat → Nat
-  | 0, _, value => value
-  | remaining + 1, offset, value =>
-    readUnsignedLoop bytes remaining (offset + 1)
-      (value * 256 + bytes[offset]!.toNat)
-
-private def readUnsigned (bytes : ByteArray) (offset count : Nat) : Nat :=
-  readUnsignedLoop bytes count offset 0
-
 private structure HeaderInfo where
   fin : Bool
   rsv1 : Bool
@@ -144,32 +132,34 @@ private def decodeHeader (role : Role) (limits : Limits) (allowRsv1 : Bool)
     if masked != role.expectsMaskedInbound then
       throw (Error.protocol "WebSocket frame has the wrong masking direction")
     let lengthCode := (second &&& 0x7f).toNat
-    let extraLengthBytes := if lengthCode < 126 then 0 else if lengthCode == 126 then 2 else 8
-    let prefixLength := 2 + extraLengthBytes
-    if available < prefixLength then
-      pure .needMore
-    else
-      if lengthCode == 127 && (bytes[offset + 2]! &&& 0x80) != 0 then
-        throw (Error.protocol "WebSocket 64-bit length has its high bit set")
-      let payloadLength :=
-        if lengthCode < 126 then lengthCode
-        else readUnsigned bytes (offset + 2) extraLengthBytes
-      if lengthCode == 126 && payloadLength < 126 then
-        throw (Error.protocol "non-minimal 16-bit WebSocket payload length")
-      if lengthCode == 127 && payloadLength < 65536 then
-        throw (Error.protocol "non-minimal 64-bit WebSocket payload length")
-      if opcode.control && payloadLength > 125 then
-        throw (Error.protocol "WebSocket control payload exceeds 125 bytes")
-      if payloadLength > limits.maxFramePayloadBytes then
-        throw (Error.messageTooBig "WebSocket frame exceeds the configured payload limit")
-      let headerLength := prefixLength + (if masked then 4 else 0)
-      if available < headerLength then
-        pure .needMore
+    let (payloadLength, prefixLength) ←
+      if lengthCode < 126 then
+        pure (lengthCode, 2)
+      else if lengthCode == 126 then
+        let some length := getUInt16BE? bytes (offset + 2) | return .needMore
+        if length < 126 then
+          throw (Error.protocol "non-minimal 16-bit WebSocket payload length")
+        pure (length.toNat, 4)
       else
-        let maskKey? := if masked then some (maskKeyAt bytes (offset + prefixLength)) else none
-        pure (.ready {
-          fin, rsv1, opcode, masked, payloadLength, headerLength, maskKey?
-        })
+        let some length := getUInt64BE? bytes (offset + 2) | return .needMore
+        if length >= ((1 : UInt64) <<< 63) then
+          throw (Error.protocol "WebSocket 64-bit length has its high bit set")
+        if length < 65536 then
+          throw (Error.protocol "non-minimal 64-bit WebSocket payload length")
+        pure (length.toNat, 10)
+    if opcode.control && payloadLength > 125 then
+      throw (Error.protocol "WebSocket control payload exceeds 125 bytes")
+    if payloadLength > limits.maxFramePayloadBytes then
+      throw (Error.messageTooBig "WebSocket frame exceeds the configured payload limit")
+    let maskKey? ←
+      if masked then
+        let some key := getUInt32BE? bytes (offset + prefixLength) | return .needMore
+        pure (some key)
+      else pure none
+    let headerLength := prefixLength + (if masked then 4 else 0)
+    pure (.ready {
+      fin, rsv1, opcode, masked, payloadLength, headerLength, maskKey?
+    })
 
 structure Decoder where
   role : Role
@@ -346,23 +336,15 @@ def feed (decoder : Decoder) (chunk : ByteArray) : Except Error (Decoder × Arra
 
 end Decoder
 
-private def appendUInt16 (out : ByteArray) (length : Nat) : ByteArray :=
-  (out.push (UInt8.ofNat (length / 256))).push (UInt8.ofNat length)
-
-private def appendUInt64 (out : ByteArray) (length : Nat) : ByteArray :=
-  (#[56, 48, 40, 32, 24, 16, 8, 0] : Array Nat).foldl
-    (fun out shift => out.push (UInt8.ofNat (length >>> shift))) out
-
 @[inline] private def appendHeaderBytes (wire : ByteArray) (first : UInt8)
-    (maskBit length : Nat) : ByteArray := Id.run do
-  let mut out := wire.push first
+    (maskBit length : Nat) : ByteArray :=
+  let out := wire.push first
   if length <= 125 then
-    out := out.push (UInt8.ofNat (maskBit + length))
+    out.push (UInt8.ofNat (maskBit + length))
   else if length <= 65535 then
-    out := appendUInt16 (out.push (UInt8.ofNat (maskBit + 126))) length
+    appendUInt16BE (out.push (UInt8.ofNat (maskBit + 126))) length.toUInt16
   else
-    out := appendUInt64 (out.push (UInt8.ofNat (maskBit + 127))) length
-  return out
+    appendUInt64BE (out.push (UInt8.ofNat (maskBit + 127))) length.toUInt64
 
 /-- Append one encoded frame to an owned accumulator. All frame validation
 precedes the first append. The caller supplies a fresh unpredictable mask key
@@ -384,13 +366,7 @@ the normal ByteArray copy-on-write behavior. -/
   let out := appendHeaderBytes wire first maskBit frame.payload.size
   match maskKey? with
   | none => pure (out.append frame.payload)
-  | some key =>
-      let maskedHeader := out
-        |>.push (key >>> 24).toUInt8
-        |>.push (key >>> 16).toUInt8
-        |>.push (key >>> 8).toUInt8
-        |>.push key.toUInt8
-      pure (maskedHeader.append (applyMask key frame.payload))
+  | some key => pure ((appendUInt32BE out key).append (applyMask key frame.payload))
 
 /-- Encode one frame. The caller supplies a fresh unpredictable key for every
 client frame; a server frame must use `none`. -/

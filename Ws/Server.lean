@@ -223,7 +223,7 @@ private def reasonPhrase (status : Nat) : String :=
 private def buildHttp1Rejection (rejection : Rejection) : Except Error ByteArray := do
   validateRejection rejection
   let reasonBytes := rejection.reason.toUTF8
-  unless reasonBytes.toList.all fun byte => byte == 0x09 || (0x20 <= byte && byte <= 0x7e) do
+  unless reasonBytes.toList.all fun byte => Byte.isOws byte || Byte.isVisibleAscii byte do
     throw (failure .invalidArgument "HTTP/1 rejection reason must contain ASCII field-value bytes")
   let reason := if rejection.reason.isEmpty then reasonPhrase rejection.status else rejection.reason
   let mut headers : Headers := #[]
@@ -301,7 +301,7 @@ private def rejectHttp1 (stream : Transport.ByteStream) (config : Config)
 private def validVersionToken (value : String) : Bool :=
   let bytes := value.toUTF8
   if bytes.isEmpty || bytes.size > 3 then false
-  else if !bytes.toList.all fun byte => 0x30 <= byte && byte <= 0x39 then false
+  else if !bytes.toList.all Byte.isDigit then false
   else if bytes.size > 1 && bytes[0]! == 0x30 then false
   else bytes.size < 3 || bytes[0]! == 0x31 || bytes[0]! == 0x32
 

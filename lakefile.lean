@@ -9,6 +9,9 @@ and the native UTF-8 tests, and provides the editor project model.
 package «ws-lean» where
   leanOptions := #[⟨`experimental.module, true⟩]
 
+require «lean-common-utils» from git
+  "https://github.com/pb64-lean/lean-common-utils.git" @ "1127e3438dcabe2920224714008a75466d5ea123"
+
 require «http2-lean» from git
   "https://github.com/pb64-lean/http2-lean.git" @
   "5350b5c1be849925dad797f0bd4966588a3839ed"

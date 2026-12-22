@@ -28,17 +28,27 @@ def main : IO Unit := do
 
   for (plain, encoded) in #[
     (ByteArray.empty, ""), ("f".toUTF8, "Zg=="), ("fo".toUTF8, "Zm8="),
-    ("foo".toUTF8, "Zm9v"), ("foobar".toUTF8, "Zm9vYmFy")
+    ("foo".toUTF8, "Zm9v"), ("foobar".toUTF8, "Zm9vYmFy"),
+    (ByteArray.mk #[0xfb, 0xff], "+/8=")
   ] do
     expect (Base64.encode plain == encoded) s!"Base64 encoding differs for {encoded}"
     expect ((← take "Base64 decode" (Base64.decodeCanonical encoded)) == plain)
       s!"Base64 roundtrip differs for {encoded}"
 
-  expectError "Base64 whitespace" (Base64.decodeCanonical "Z g==")
-  expectError "Base64 unpadded" (Base64.decodeCanonical "Zg")
-  expectError "Base64 early padding" (Base64.decodeCanonical "Z===")
-  expectError "Base64 nonzero one-byte pad bits" (Base64.decodeCanonical "Zh==")
-  expectError "Base64 nonzero two-byte pad bits" (Base64.decodeCanonical "Zm9=")
+  for (encoded, message) in #[
+    ("Z g==", "Base64 length is not a multiple of four"),
+    ("Zg", "Base64 length is not a multiple of four"),
+    ("Z g=", "invalid Base64 character"),
+    ("-_8=", "invalid Base64 character"),
+    ("Z===", "invalid Base64 character"),
+    ("Zg=A", "invalid Base64 padding"),
+    ("Zg==Zm9v", "Base64 padding appeared before the end"),
+    ("Zh==", "Base64 encoding is not canonical"),
+    ("Zm9=", "Base64 encoding is not canonical")
+  ] do
+    let .error error := Base64.decodeCanonical encoded
+      | throw (IO.userError s!"accepted invalid Base64 {encoded}")
+    expect (error == Error.invalidArgument message) s!"wrong Base64 error for {encoded}"
 
   let key := "dGhlIHNhbXBsZSBub25jZQ=="
   expect ((← take "client key" (Handshake.validateClientKey key)).size == 16)

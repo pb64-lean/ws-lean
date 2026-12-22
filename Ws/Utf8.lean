@@ -1,5 +1,6 @@
 module
 
+import CommonUtils.Text.Utf8
 public import Ws.Basic
 public import Ws.Internal.Utf8
 
@@ -19,69 +20,60 @@ structure State where
 
 def State.complete (state : State) : Bool := state.remaining == 0
 
-private def beginSequence (byte : Nat) : Except Error State :=
-  if byte <= 0x7f then
-    pure {}
-  else if 0xc2 <= byte && byte <= 0xdf then
-    pure {
-      remaining := 1, codepoint := byte &&& 0x1f, minimum := 0x80
+-- Project the shared validator's state onto the public scalar and byte bounds.
+private def beginSequence (byte : UInt8) : Except Error State := do
+  let .ok next := CommonUtils.Text.Utf8.feedByte .init byte
+    | throw (Error.invalidPayload "invalid UTF-8 leading byte")
+  match next with
+  | .init => pure {}
+  | .need1 => pure {
+      remaining := 1, codepoint := byte.toNat &&& 0x1f, minimum := 0x80
     }
-  else if byte == 0xe0 then
-    pure {
-      remaining := 2, codepoint := byte &&& 0x0f, minimum := 0x800,
-      nextMinimum := 0xa0
+  | .need2 | .afterE0 | .afterED => pure {
+      remaining := 2, codepoint := byte.toNat &&& 0x0f, minimum := 0x800
+      nextMinimum := if next == .afterE0 then 0xa0 else 0x80
+      nextMaximum := if next == .afterED then 0x9f else 0xbf
     }
-  else if (0xe1 <= byte && byte <= 0xec) || (0xee <= byte && byte <= 0xef) then
-    pure {
-      remaining := 2, codepoint := byte &&& 0x0f, minimum := 0x800
+  | .need3 | .afterF0 | .afterF4 => pure {
+      remaining := 3, codepoint := byte.toNat &&& 0x07, minimum := 0x10000
+      nextMinimum := if next == .afterF0 then 0x90 else 0x80
+      nextMaximum := if next == .afterF4 then 0x8f else 0xbf
     }
-  else if byte == 0xed then
-    pure {
-      remaining := 2, codepoint := byte &&& 0x0f, minimum := 0x800,
-      nextMaximum := 0x9f
-    }
-  else if byte == 0xf0 then
-    pure {
-      remaining := 3, codepoint := byte &&& 0x07, minimum := 0x10000,
-      nextMinimum := 0x90
-    }
-  else if 0xf1 <= byte && byte <= 0xf3 then
-    pure {
-      remaining := 3, codepoint := byte &&& 0x07, minimum := 0x10000
-    }
-  else if byte == 0xf4 then
-    pure {
-      remaining := 3, codepoint := byte &&& 0x07, minimum := 0x10000,
-      nextMaximum := 0x8f
-    }
-  else
-    throw (Error.invalidPayload "invalid UTF-8 leading byte")
+
+private def nextRemaining? (state : State) (byte : UInt8) : Option Nat := do
+  let pending : CommonUtils.Text.Utf8.State ←
+    match state.remaining, state.nextMinimum, state.nextMaximum with
+    | 1, 0x80, 0xbf => pure .need1
+    | 2, 0x80, 0xbf => pure .need2
+    | 3, 0x80, 0xbf => pure .need3
+    | 2, 0xa0, 0xbf => pure .afterE0
+    | 2, 0x80, 0x9f => pure .afterED
+    | 3, 0x90, 0xbf => pure .afterF0
+    | 3, 0x80, 0x8f => pure .afterF4
+    | _, lo, hi =>
+      -- Callers can construct states with arbitrary bounds and counts.
+      guard (lo <= byte.toNat && byte.toNat <= hi)
+      return state.remaining - 1
+  match CommonUtils.Text.Utf8.feedByte pending byte with
+  | .ok .init => some 0
+  | .ok .need1 => some 1
+  | .ok .need2 => some 2
+  | _ => none
 
 def feedByte (state : State) (byte : UInt8) : Except Error State := do
-  let value := byte.toNat
-  if state.remaining == 0 then
-    beginSequence value
+  if state.complete then return ← beginSequence byte
+  let some remaining := nextRemaining? state byte
+    | throw (Error.invalidPayload "invalid UTF-8 continuation byte")
+  let codepoint := (state.codepoint <<< 6) ||| (byte.toNat &&& 0x3f)
+  if remaining == 0 then
+    unless state.minimum <= codepoint && codepoint.isValidChar do
+      throw (Error.invalidPayload "invalid UTF-8 scalar value")
+    pure {}
   else
-    unless state.nextMinimum <= value && value <= state.nextMaximum do
-      throw (Error.invalidPayload "invalid UTF-8 continuation byte")
-    let codepoint := (state.codepoint <<< 6) ||| (value &&& 0x3f)
-    let remaining := state.remaining - 1
-    if remaining == 0 then
-      unless state.minimum <= codepoint && codepoint <= 0x10ffff &&
-          !(0xd800 <= codepoint && codepoint <= 0xdfff) do
-        throw (Error.invalidPayload "invalid UTF-8 scalar value")
-      pure {}
-    else
-      pure {
-        state with
-        remaining, codepoint, nextMinimum := 0x80, nextMaximum := 0xbf
-      }
+    pure { state with remaining, codepoint, nextMinimum := 0x80, nextMaximum := 0xbf }
 
-/-- Consume at most three original continuation transitions, preserving their
-exact errors. After canonical completion, strict suffix success returns canonical.
-On failure skip only its validated ASCII prefix, then fold from that reported
-boundary; on exhaustion or lack of fuel, fold from the current offset.
-The sole caller starts offset 0 with remaining 1..3, so offsets stay in 0..3. -/
+/-- Finish up to three pending continuations before checking the suffix.
+If validation fails, skip only the certified ASCII prefix. -/
 @[noinline] private def feedRepaired (fuel : Nat) (state : State)
     (bytes : @& ByteArray) (offset : Nat) : Except Error State :=
   if state.complete then
@@ -99,9 +91,7 @@ The sole caller starts offset 0 with remaining 1..3, so offsets stay in 0..3. -/
       else bytes.foldlM (init := state) (start := offset) feedByte
 termination_by fuel
 
-/-- Keep partial-state repair off the complete-state fast path. State transfers
-through original transitions; fallback resumes from the current byte with its
-corresponding state, without replaying already consumed bytes. -/
+/-- Attempt native suffix validation when at least eight bytes will remain. -/
 @[noinline] private def feedCold (state : State) (bytes : ByteArray) : Except Error State :=
   if 0 < state.remaining && state.remaining <= 3 &&
       state.remaining + 8 <= bytes.size then
@@ -109,12 +99,9 @@ corresponding state, without replaying already consumed bytes. -/
   else bytes.foldlM (init := state) feedByte
 
 def feed (state : State) (bytes : ByteArray) : Except Error State := do
-  -- Empty input preserves every state field, including a caller-supplied
-  -- complete state that has not been canonicalized by a nonempty feed.
+  -- Empty input preserves even a caller-supplied noncanonical state.
   if bytes.isEmpty then return state
-  -- Complete valid chunks need no incremental state allocation per byte.
-  -- A partial chunk or invalid input still uses the original state machine,
-  -- preserving continuation bounds, partial states and exact error details.
+  -- Only partial or invalid chunks need bytewise state and error details.
   if state.complete && Ws.Internal.Utf8.validate bytes then return {}
   feedCold state bytes
 
